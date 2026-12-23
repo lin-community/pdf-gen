@@ -1,0 +1,585 @@
+//! Page drawing primitives (text, line, rect, images) and auto-paginated tables.
+
+fun CheckPageIndex(page: I32, pageCount: I64) -> I64 ! PdfError {
+	let idx = page as I64
+	if idx < 0 || idx >= pageCount {
+		return .Err(PdfError.New(.InvalidConfig, "pdf-gen: page index out of range"))
+	}
+	.Ok(idx)
+}
+
+fun EnsureStdFontRef(pg: PdfPageData, fontName: String) {
+	var i: I64 = 0
+	for i < pg.usedStdFonts.Len() {
+		if pg.usedStdFonts[i] == fontName { return }
+		i += 1
+	}
+	pg.usedStdFonts.Push(fontName)
+}
+
+fun EnsureEmbedFontRef(pg: PdfPageData, idx: I64) {
+	var i: I64 = 0
+	for i < pg.usedEmbedFonts.Len() {
+		if pg.usedEmbedFonts[i] == idx { return }
+		i += 1
+	}
+	pg.usedEmbedFonts.Push(idx)
+}
+
+fun EnsureImageRef(pg: PdfPageData, idx: I64) {
+	var i: I64 = 0
+	for i < pg.usedImages.Len() {
+		if pg.usedImages[i] == idx { return }
+		i += 1
+	}
+	pg.usedImages.Push(idx)
+}
+
+/// Returns the deterministic page-local resource name for a Standard-14 font on `pg`.
+/// Wait: we map Standard-14 resource names globally inside `Render()`; to keep content streams
+/// independent of lazy global numbering, we assign fixed canonical names (`S_H`, `S_HB`, `S_TR`, `S_C`)
+/// — wait! `Render()` assigns `S1`, `S2`, ... Let's make `StdFontResName` canonical so content
+/// streams and page `/Resources /Font` always agree!
+fun StdFontResName(fontName: String) -> String {
+	if fontName == "Helvetica" { return "StdH" }
+	if fontName == "Helvetica-Bold" { return "StdHB" }
+	if fontName == "Times-Roman" { return "StdTR" }
+	"StdC"
+}
+
+/// Measures the advance width in points of a single Unicode codepoint.
+fun MeasureSingleCodepoint(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, cp: U32, fontSize: F64) -> F64 {
+	if isStd {
+		if fontName == "Courier" { return 0.6 * fontSize }
+		var w: I64 = 55
+		let b = cp as I64
+		if b >= 32 && b <= 126 {
+			w = HELVETICA_WIDTHS[b - 32] as I64
+		}
+		if fontName == "Helvetica-Bold" {
+			w = w + 3
+		}
+		return w as F64 / 100.0 * fontSize
+	}
+	if embedIdx >= 0 {
+		let entry = doc.embedFonts[embedIdx]
+		let upm = entry.parsed.UnitsPerEm() as F64
+		if upm <= 0.0 { return 0.0 }
+		var gid = entry.parsed.GlyphId(cp)
+		if gid > 0xFFFFu32 {
+			gid = 0u32
+		}
+		match entry.parsed.GlyphMetricsOf(gid) {
+			.Ok(m) => return m.advanceWidth as F64 / upm * fontSize
+			.Err(_) => return 0.5 * fontSize
+		}
+	}
+	0.55 * fontSize
+}
+
+/// Measures the advance width in points of a UTF-8 string without allocating.
+fun MeasureLineWidth(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, text: String, fontSize: F64) -> F64 {
+	var total: F64 = 0.0
+	var i: I64 = 0
+	let n = text.Len()
+	for i < n {
+		let step = DecodeUtf8Next(text, i)
+		total += MeasureSingleCodepoint(doc, isStd, fontName, embedIdx, step.cp, fontSize)
+		i = step.nextIdx
+	}
+	total
+}
+
+/// Wraps a UTF-8 string into lines fitting within `maxWidthPt` in a single O(N) pass.
+fun WrapCellText(doc: PdfDoc, fontName: String, text: String, fontSize: F64, maxWidthPt: F64) -> List[String] {
+	let lines: List[String] = []
+	if text.Len() == 0 {
+		lines.Push("")
+		return lines
+	}
+	let effWidth = if maxWidthPt <= fontSize { fontSize } else { maxWidthPt }
+	let isStd = IsStandardFont(fontName)
+	let embedIdx = match doc.embedFontIndex.Get(fontName) {
+		.Some(v) => v
+		.None => -1
+	}
+	let bytes = text.Bytes()
+	var lineStart: I64 = 0
+	var curWidth: F64 = 0.0
+	var i: I64 = 0
+	let n = text.Len()
+	for i < n {
+		let b = text.ByteAt(i)
+		if b == b'\r' {
+			lines.Push(String.FromBytes(bytes[lineStart..i]))
+			if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			lineStart = i
+			curWidth = 0.0
+			continue
+		}
+		if b == b'\n' {
+			lines.Push(String.FromBytes(bytes[lineStart..i]))
+			i += 1
+			lineStart = i
+			curWidth = 0.0
+			continue
+		}
+		let step = DecodeUtf8Next(text, i)
+		let cw = MeasureSingleCodepoint(doc, isStd, fontName, embedIdx, step.cp, fontSize)
+		if curWidth + cw > effWidth && i > lineStart {
+			lines.Push(String.FromBytes(bytes[lineStart..i]))
+			lineStart = i
+			curWidth = cw
+		} else {
+			curWidth += cw
+		}
+		i = step.nextIdx
+	}
+	if lineStart < n {
+		lines.Push(String.FromBytes(bytes[lineStart..n]))
+	}
+	if lines.Len() == 0 {
+		lines.Push("")
+	}
+	lines
+}
+
+def PdfDoc {
+	/// Draws `text` at `(x, y)` using the document's active font.
+	pub fun DrawText(var self, page: I32, x: F64, y: F64, text: String, size: F64, color: PdfColor) -> Unit ! PdfError {
+		self.DrawTextWithFont(page, self.activeFont, x, y, text, size, color)
+	}
+
+	/// Draws `text` at `(x, y)` using the specified Standard-14 or registered TrueType font.
+	///
+	/// Non-ASCII text is strictly rejected when using a Standard-14 WinAnsi font.
+	pub fun DrawTextWithFont(var self, page: I32, fontName: String, x: F64, y: F64, text: String, size: F64, color: PdfColor) -> Unit ! PdfError {
+		let pIdx = try CheckPageIndex(page, self.pages.Len())
+		try CheckCoord(x, "x")
+		try CheckCoord(y, "y")
+		try CheckPositive(size, "font size")
+		try CheckColor(color)
+
+		if IsStandardFont(fontName) {
+			if !IsWinAnsiPrintable(text) {
+				return .Err(PdfError.New(.FontError, "pdf-gen: non-ASCII or control text requires an embedded TrueType font (Type0/Identity-H)"))
+			}
+			let pg = self.pages[pIdx]
+			EnsureStdFontRef(pg, fontName)
+			let out = pg.content
+			AppendStr(out, "BT /")
+			AppendStr(out, StdFontResName(fontName))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(size))
+			AppendStr(out, " Tf ")
+			AppendStr(out, FmtPdfNum(color.r))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(color.g))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(color.b))
+			AppendStr(out, " rg 1 0 0 1 ")
+			AppendStr(out, FmtPdfNum(x))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(y))
+			AppendStr(out, " Tm ")
+			AppendEscapedPdfString(out, text)
+			AppendStr(out, " Tj ET\n")
+			return .Ok(.())
+		}
+
+		let embedIdx = match self.embedFontIndex.Get(fontName) {
+			.Some(v) => v
+			.None => return .Err(PdfError.New(.FontError, "pdf-gen: unknown font: " + fontName))
+		}
+		let entry = self.embedFonts[embedIdx]
+		let hex = try EncodeEmbedTextHex(entry, text)
+		let pg = self.pages[pIdx]
+		EnsureEmbedFontRef(pg, embedIdx)
+		let out = pg.content
+		AppendStr(out, "BT /")
+		AppendStr(out, entry.resName)
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(size))
+		AppendStr(out, " Tf ")
+		AppendStr(out, FmtPdfNum(color.r))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(color.g))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(color.b))
+		AppendStr(out, " rg 1 0 0 1 ")
+		AppendStr(out, FmtPdfNum(x))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y))
+		AppendStr(out, " Tm ")
+		AppendBytes(out, hex)
+		AppendStr(out, " Tj ET\n")
+		.Ok(.())
+	}
+
+	/// Draws a stroked line segment from `(x1, y1)` to `(x2, y2)`.
+	pub fun DrawLine(var self, page: I32, x1: F64, y1: F64, x2: F64, y2: F64, width: F64, color: PdfColor) -> Unit ! PdfError {
+		let pIdx = try CheckPageIndex(page, self.pages.Len())
+		try CheckCoord(x1, "x1")
+		try CheckCoord(y1, "y1")
+		try CheckCoord(x2, "x2")
+		try CheckCoord(y2, "y2")
+		try CheckPositive(width, "line width")
+		try CheckColor(color)
+		let out = self.pages[pIdx].content
+		AppendStr(out, "q ")
+		AppendStr(out, FmtPdfNum(width))
+		AppendStr(out, " w ")
+		AppendStr(out, FmtPdfNum(color.r))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(color.g))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(color.b))
+		AppendStr(out, " RG ")
+		AppendStr(out, FmtPdfNum(x1))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y1))
+		AppendStr(out, " m ")
+		AppendStr(out, FmtPdfNum(x2))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y2))
+		AppendStr(out, " l S Q\n")
+		.Ok(.())
+	}
+
+	/// Draws an axis-aligned rectangle with optional fill and/or stroke.
+	pub fun DrawRect(var self, page: I32, x: F64, y: F64, w: F64, h: F64, fill: Bool, stroke: Bool, strokeWidth: F64, fillColor: PdfColor, strokeColor: PdfColor) -> Unit ! PdfError {
+		let pIdx = try CheckPageIndex(page, self.pages.Len())
+		try CheckCoord(x, "x")
+		try CheckCoord(y, "y")
+		try CheckNonNegative(w, "rect width")
+		try CheckNonNegative(h, "rect height")
+		if stroke {
+			try CheckPositive(strokeWidth, "strokeWidth")
+			try CheckColor(strokeColor)
+		}
+		if fill {
+			try CheckColor(fillColor)
+		}
+		if !fill && !stroke { return .Ok(.()) }
+		let out = self.pages[pIdx].content
+		AppendStr(out, "q ")
+		if fill {
+			AppendStr(out, FmtPdfNum(fillColor.r))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(fillColor.g))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(fillColor.b))
+			AppendStr(out, " rg ")
+		}
+		if stroke {
+			AppendStr(out, FmtPdfNum(strokeWidth))
+			AppendStr(out, " w ")
+			AppendStr(out, FmtPdfNum(strokeColor.r))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(strokeColor.g))
+			AppendStr(out, " ")
+			AppendStr(out, FmtPdfNum(strokeColor.b))
+			AppendStr(out, " RG ")
+		}
+		AppendStr(out, FmtPdfNum(x))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(w))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(h))
+		AppendStr(out, " re ")
+		if fill && stroke {
+			AppendStr(out, "B")
+		} else if fill {
+			AppendStr(out, "f")
+		} else {
+			AppendStr(out, "S")
+		}
+		AppendStr(out, " Q\n")
+		.Ok(.())
+	}
+
+	/// Embeds an RGB24 image XObject and draws it scaled to `(wPt, hPt)` at bottom-left `(x, y)`.
+	pub fun DrawImageRgb(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgb24: Slice[U8]) -> Unit ! PdfError {
+		let pIdx = try CheckPageIndex(page, self.pages.Len())
+		try CheckCoord(x, "x")
+		try CheckCoord(y, "y")
+		try CheckPositive(wPt, "image wPt")
+		try CheckPositive(hPt, "image hPt")
+		let imIdx = self.images.Len()
+		let resName = "Im" + (imIdx + 1).ToString()
+		let entry = try BuildImageRgbEntry(resName, imgW, imgH, rgb24, self.limits.maxImageDim)
+		self.images.Push(entry)
+		let pg = self.pages[pIdx]
+		EnsureImageRef(pg, imIdx)
+		let out = pg.content
+		AppendStr(out, "q ")
+		AppendStr(out, FmtPdfNum(wPt))
+		AppendStr(out, " 0 0 ")
+		AppendStr(out, FmtPdfNum(hPt))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(x))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y))
+		AppendStr(out, " cm /")
+		AppendStr(out, resName)
+		AppendStr(out, " Do Q\n")
+		.Ok(.())
+	}
+
+	/// Embeds an RGBA8 image XObject (with `/SMask` alpha plane) and draws it at `(x, y)`.
+	pub fun DrawImageRgba(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgba32: Slice[U8]) -> Unit ! PdfError {
+		let pIdx = try CheckPageIndex(page, self.pages.Len())
+		try CheckCoord(x, "x")
+		try CheckCoord(y, "y")
+		try CheckPositive(wPt, "image wPt")
+		try CheckPositive(hPt, "image hPt")
+		let imIdx = self.images.Len()
+		let resName = "Im" + (imIdx + 1).ToString()
+		let entry = try BuildImageRgbaEntry(resName, imgW, imgH, rgba32, self.limits.maxImageDim)
+		self.images.Push(entry)
+		let pg = self.pages[pIdx]
+		EnsureImageRef(pg, imIdx)
+		let out = pg.content
+		AppendStr(out, "q ")
+		AppendStr(out, FmtPdfNum(wPt))
+		AppendStr(out, " 0 0 ")
+		AppendStr(out, FmtPdfNum(hPt))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(x))
+		AppendStr(out, " ")
+		AppendStr(out, FmtPdfNum(y))
+		AppendStr(out, " cm /")
+		AppendStr(out, resName)
+		AppendStr(out, " Do Q\n")
+		.Ok(.())
+	}
+
+	/// Lays out an automatically paginated table across one or more pages of `size`.
+	pub fun AddTable(var self, size: PageSize, spec: TableSpec) -> Unit ! PdfError {
+		try CheckPositive(size.widthPt, "page.widthPt")
+		try CheckPositive(size.heightPt, "page.heightPt")
+		try CheckPositive(spec.fontSize, "table.fontSize")
+		try CheckPositive(spec.headerFontSize, "table.headerFontSize")
+		try CheckNonNegative(spec.marginPt, "table.marginPt")
+		try CheckNonNegative(spec.rowPaddingPt, "table.rowPaddingPt")
+		try CheckPositive(spec.lineHeightFactor, "table.lineHeightFactor")
+		try CheckColor(spec.borderColor)
+		try CheckColor(spec.headerBgColor)
+		try CheckColor(spec.headerTextColor)
+		try CheckColor(spec.zebraBgColor)
+		try CheckColor(spec.textColor)
+
+		let numCols = spec.headers.Len()
+		if numCols == 0 {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: table headers must not be empty"))
+		}
+		let hasHeaderBand = spec.headerText.Len() > 0
+		let hasFooterBand = spec.footerText.Len() > 0 || spec.showPageNumbers
+		let headerBandPt = if hasHeaderBand { spec.headerFontSize * 1.45 + 10.0 } else { 0.0 }
+		let footerBandPt = if hasFooterBand { spec.fontSize * 1.45 + 10.0 } else { 0.0 }
+		let contentW = size.widthPt - spec.marginPt * 2.0
+		let contentH = size.heightPt - spec.marginPt * 2.0 - headerBandPt - footerBandPt
+		if contentW <= 10.0 || contentH <= 10.0 {
+			return .Err(PdfError.New(.InvalidCoord, "pdf-gen: table margins leave insufficient drawable area"))
+		}
+
+		let fontName = if spec.fontName.Len() > 0 { spec.fontName } else { self.activeFont }
+		if !IsStandardFont(fontName) {
+			match self.embedFontIndex.Get(fontName) {
+				.Some(_) => {}
+				.None => return .Err(PdfError.New(.FontError, "pdf-gen: unknown table font: " + fontName))
+			}
+		}
+		// Use Helvetica-Bold automatically for crisp Standard-14 table headers when body is Helvetica.
+		let headerFontName = if fontName == "Helvetica" { "Helvetica-Bold" } else { fontName }
+
+		// Resolve column widths (equal split when unspecified).
+		let widths = List[F64].WithCapacity(numCols)
+		if spec.colWidths.Len() == numCols {
+			var ci: I64 = 0
+			for ci < numCols {
+				try CheckPositive(spec.colWidths[ci], "table.colWidths")
+				widths.Push(spec.colWidths[ci])
+				ci += 1
+			}
+		} else if spec.colWidths.Len() == 0 {
+			let eqW = contentW / numCols as F64
+			var ci: I64 = 0
+			for ci < numCols {
+				widths.Push(eqW)
+				ci += 1
+			}
+		} else {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: colWidths length must match headers length or be empty"))
+		}
+
+		// Resolve column alignments (default Left when unspecified).
+		let aligns = List[TableAlign].WithCapacity(numCols)
+		if spec.colAligns.Len() == numCols {
+			var ci: I64 = 0
+			for ci < numCols {
+				aligns.Push(spec.colAligns[ci])
+				ci += 1
+			}
+		} else if spec.colAligns.Len() == 0 {
+			var ci: I64 = 0
+			for ci < numCols {
+				aligns.Push(.Left)
+				ci += 1
+			}
+		} else {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: colAligns length must match headers length or be empty"))
+		}
+
+		let headerLineH = spec.headerFontSize * spec.lineHeightFactor
+		let bodyLineH = spec.fontSize * spec.lineHeightFactor
+
+		// Pre-wrap header cells once.
+		let headerLines = List[List[String]].WithCapacity(numCols)
+		var maxHeaderLines: I64 = 1
+		var hc: I64 = 0
+		for hc < numCols {
+			let innerW = widths[hc] - spec.rowPaddingPt * 2.0
+			let wl = WrapCellText(*self, headerFontName, spec.headers[hc], spec.headerFontSize, innerW)
+			if wl.Len() > maxHeaderLines {
+				maxHeaderLines = wl.Len()
+			}
+			headerLines.Push(wl)
+			hc += 1
+		}
+		let headerH = maxHeaderLines as F64 * headerLineH + spec.rowPaddingPt * 2.0
+		let tableTopY = size.heightPt - spec.marginPt - headerBandPt
+		let tableBottomY = spec.marginPt + footerBandPt
+
+		let tablePages: List[I32] = []
+		var curPage = try self.AddPage(size)
+		tablePages.Push(curPage)
+		var yTop = tableTopY
+
+		try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, headerLines, headerH, spec.headerFontSize, headerLineH, spec.rowPaddingPt, headerFontName, true, spec.headerBgColor, spec.borderColor, spec.headerTextColor)
+		yTop -= headerH
+
+		var ri: I64 = 0
+		for ri < spec.rows.Len() {
+			let row = spec.rows[ri]
+			let cellLines = List[List[String]].WithCapacity(numCols)
+			var maxLines: I64 = 1
+			var ci: I64 = 0
+			for ci < numCols {
+				let cellText = if ci < row.Len() { row[ci] } else { "" }
+				let innerW = widths[ci] - spec.rowPaddingPt * 2.0
+				let wl = WrapCellText(*self, fontName, cellText, spec.fontSize, innerW)
+				if wl.Len() > maxLines {
+					maxLines = wl.Len()
+				}
+				cellLines.Push(wl)
+				ci += 1
+			}
+			let rowH = maxLines as F64 * bodyLineH + spec.rowPaddingPt * 2.0
+			if yTop - rowH < tableBottomY {
+				curPage = try self.AddPage(size)
+				tablePages.Push(curPage)
+				yTop = tableTopY
+				if spec.repeatHeader {
+					try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, headerLines, headerH, spec.headerFontSize, headerLineH, spec.rowPaddingPt, headerFontName, true, spec.headerBgColor, spec.borderColor, spec.headerTextColor)
+					yTop -= headerH
+				}
+			}
+			let fillRow = spec.zebraEnabled && ri % 2 == 1
+			let rowBg = if fillRow { spec.zebraBgColor } else { PdfColor.White() }
+			try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, cellLines, rowH, spec.fontSize, bodyLineH, spec.rowPaddingPt, fontName, fillRow, rowBg, spec.borderColor, spec.textColor)
+			yTop -= rowH
+			ri += 1
+		}
+
+		// Stamp optional running header divider and footer (including accurate `Page X / Y`).
+		if hasHeaderBand || hasFooterBand {
+			let mutedColor = PdfColor.Rgb(0.392, 0.455, 0.545)
+			let dividerColor = PdfColor.Rgb(0.886, 0.910, 0.941)
+			let totalPages = self.pages.Len()
+			let isFooterStd = IsStandardFont(fontName)
+			let footerEmbedIdx = match self.embedFontIndex.Get(fontName) {
+				.Some(v) => v
+				.None => -1
+			}
+			let footerFontSize = if spec.fontSize > 8.5 { spec.fontSize - 1.5 } else { spec.fontSize }
+			var tpi: I64 = 0
+			for tpi < tablePages.Len() {
+				let pg = tablePages[tpi]
+				if hasHeaderBand {
+					let headerY = size.heightPt - spec.marginPt - spec.headerFontSize
+					let lineY = size.heightPt - spec.marginPt - headerBandPt + 4.0
+					try self.DrawTextWithFont(pg, headerFontName, spec.marginPt, headerY, spec.headerText, spec.headerFontSize, spec.headerTextColor)
+					try self.DrawLine(pg, spec.marginPt, lineY, size.widthPt - spec.marginPt, lineY, 0.5, dividerColor)
+				}
+				if hasFooterBand {
+					let footerLineY = spec.marginPt + footerBandPt - 4.0
+					let footerY = spec.marginPt + 2.0
+					try self.DrawLine(pg, spec.marginPt, footerLineY, size.widthPt - spec.marginPt, footerLineY, 0.5, dividerColor)
+					if spec.footerText.Len() > 0 {
+						try self.DrawTextWithFont(pg, fontName, spec.marginPt, footerY, spec.footerText, footerFontSize, mutedColor)
+					}
+					if spec.showPageNumbers {
+						let pageLabel = "Page " + (pg as I64 + 1).ToString() + " / " + totalPages.ToString()
+						let labelW = MeasureLineWidth(*self, isFooterStd, fontName, footerEmbedIdx, pageLabel, footerFontSize)
+						let labelX = size.widthPt - spec.marginPt - labelW
+						try self.DrawTextWithFont(pg, fontName, labelX, footerY, pageLabel, footerFontSize, mutedColor)
+					}
+				}
+				tpi += 1
+			}
+		}
+		.Ok(.())
+	}
+
+	fun DrawTableRow(var self, page: I32, xStart: F64, yTop: F64, widths: List[F64], aligns: List[TableAlign], cellLines: List[List[String]], rowH: F64, fontSize: F64, lineH: F64, padPt: F64, fontName: String, fillBg: Bool, bgColor: PdfColor, borderColor: PdfColor, textColor: PdfColor) -> Unit ! PdfError {
+		let yBottom = yTop - rowH
+		let isStd = IsStandardFont(fontName)
+		let embedIdx = match self.embedFontIndex.Get(fontName) {
+			.Some(v) => v
+			.None => -1
+		}
+		var x = xStart
+		var ci: I64 = 0
+		for ci < widths.Len() {
+			let cw = widths[ci]
+			try self.DrawRect(page, x, yBottom, cw, rowH, fillBg, true, 0.5, bgColor, borderColor)
+			let lines = cellLines[ci]
+			let colAlign = aligns[ci]
+			var li: I64 = 0
+			for li < lines.Len() {
+				let lineText = lines[li]
+				var textX = x + padPt
+				match colAlign {
+					.Left => {}
+					.Center => {
+						let lw = MeasureLineWidth(*self, isStd, fontName, embedIdx, lineText, fontSize)
+						let centered = x + (cw - lw) * 0.5
+						if centered > textX {
+							textX = centered
+						}
+					}
+					.Right => {
+						let lw = MeasureLineWidth(*self, isStd, fontName, embedIdx, lineText, fontSize)
+						let righted = x + cw - padPt - lw
+						if righted > textX {
+							textX = righted
+						}
+					}
+				}
+				let lineY = yTop - padPt - (li as F64 + 0.8) * lineH
+				try self.DrawTextWithFont(page, fontName, textX, lineY, lineText, fontSize, textColor)
+				li += 1
+			}
+			x += cw
+			ci += 1
+		}
+		.Ok(.())
+	}
+}

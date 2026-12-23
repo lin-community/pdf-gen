@@ -1,0 +1,349 @@
+//! PDF 1.4 formatting, escaping, UTF-8/UTF-16BE encoding, and Standard-14 width tables.
+
+/// Approximate glyph widths in 1/1000 em for Helvetica ASCII 0x20..=0x7E (`.rodata` slice).
+const HELVETICA_WIDTHS: Slice[U8] = [27, 27, 35, 55, 55, 88, 66, 19, 33, 33, 38, 58, 27, 33, 27, 27, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 27, 27, 58, 58, 58, 55, 101, 66, 66, 72, 72, 66, 61, 77, 72, 27, 50, 66, 55, 83, 72, 77, 66, 77, 72, 66, 61, 72, 66, 94, 66, 66, 61, 27, 27, 27, 46, 55, 33, 55, 55, 50, 55, 55, 27, 55, 55, 22, 22, 50, 22, 83, 55, 55, 55, 55, 33, 50, 27, 55, 50, 72, 50, 50, 50, 33, 26, 33, 58]
+
+// 32..=47: space ! " # $ % & ' ( ) * + , - . /
+// 48..=63: 0..9 : ; < = > ?
+// 64..=79: @ A..O
+// 80..=95: P..Z [ \ ] ^ _
+// 96..=111: ` a..o
+// 112..=126: p..z { | } ~
+
+/// Hex uppercase digits as a `.rodata` slice.
+const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
+/// Appends every byte of ASCII/UTF-8 string `s` onto `dst`.
+fun AppendStr(dst: List[U8], s: String) {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+/// Appends all bytes of `src` onto `dst`.
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+/// Appends all bytes of slice `src` onto `dst`.
+fun AppendSlice(dst: List[U8], src: Slice[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+/// Formats a finite `F64` into PDF real syntax (no exponential notation, max 3 decimals).
+fun FmtPdfNum(v: F64) -> String {
+	var x = v
+	var neg = false
+	if x < 0.0 {
+		neg = true
+		x = -x
+	}
+	// Round to thousandths.
+	let scaled = (x * 1000.0 + 0.5) as I64
+	if scaled == 0 { return "0" }
+	let intPart = scaled / 1000
+	var fracPart = scaled % 1000
+	let sb = StringBuilder.New()
+	if neg {
+		sb.AppendByte(b'-')
+	}
+	sb.Append(intPart.ToString())
+	if fracPart > 0 {
+		sb.AppendByte(b'.')
+		var d1 = fracPart / 100
+		var d2 = fracPart / 10 % 10
+		var d3 = fracPart % 10
+		sb.AppendByte((48 + d1) as U8)
+		if d2 != 0 || d3 != 0 {
+			sb.AppendByte((48 + d2) as U8)
+			if d3 != 0 {
+				sb.AppendByte((48 + d3) as U8)
+			}
+		}
+	}
+	sb.Build()
+}
+
+/// Formats an `I64` as an exact 10-digit zero-padded decimal string for PDF `xref` offsets.
+fun FmtXrefOffset(offset: I64) -> String {
+	let s = offset.ToString()
+	let sb = StringBuilder.New()
+	var pad = 10 - s.Len()
+	for pad > 0 {
+		sb.AppendByte(b'0')
+		pad -= 1
+	}
+	sb.Append(s)
+	sb.Build()
+}
+
+/// Appends a single byte encoded as 2 uppercase hex digits onto `dst`.
+fun AppendHexByte(dst: List[U8], b: U8) {
+	let v = b as I64
+	dst.Push(HEX_UPPER[v >> 4 & 15])
+	dst.Push(HEX_UPPER[v & 15])
+}
+
+/// Appends a 16-bit big-endian integer encoded as 4 uppercase hex digits onto `dst`.
+fun AppendHexU16(dst: List[U8], v: U32) {
+	let n = v as I64
+	dst.Push(HEX_UPPER[n >> 12 & 15])
+	dst.Push(HEX_UPPER[n >> 8 & 15])
+	dst.Push(HEX_UPPER[n >> 4 & 15])
+	dst.Push(HEX_UPPER[n & 15])
+}
+
+/// Returns `true` when `s` consists strictly of printable/control ASCII bytes (`< 0x80`).
+fun IsAscii(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		if s.ByteAt(i) >= 128u8 { return false }
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` when `s` contains only valid WinAnsi literal bytes (`0x20..=0x7E`, `\t`).
+fun IsWinAnsiPrintable(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= 128u8 { return false }
+		if b < 32u8 && b != 9u8 { return false }
+		if b == 127u8 { return false }
+		i += 1
+	}
+	true
+}
+
+/// Appends a PDF literal string `(...)` with strict escaping for `\`, `(`, `)`, and control bytes.
+fun AppendEscapedPdfString(dst: List[U8], s: String) {
+	dst.Push(b'(')
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			dst.Push(b'\\')
+			dst.Push(b'\\')
+		} else if b == b'(' {
+			dst.Push(b'\\')
+			dst.Push(b'(')
+		} else if b == b')' {
+			dst.Push(b'\\')
+			dst.Push(b')')
+		} else if b == b'\n' {
+			dst.Push(b'\\')
+			dst.Push(b'n')
+		} else if b == b'\r' {
+			dst.Push(b'\\')
+			dst.Push(b'r')
+		} else if b == b'\t' {
+			dst.Push(b'\\')
+			dst.Push(b't')
+		} else if b == 8u8 {
+			dst.Push(b'\\')
+			dst.Push(b'b')
+		} else if b == 12u8 {
+			dst.Push(b'\\')
+			dst.Push(b'f')
+		} else if b < 32u8 || b >= 127u8 {
+			let v = b as I64
+			dst.Push(b'\\')
+			dst.Push((48 + (v >> 6 & 7)) as U8)
+			dst.Push((48 + (v >> 3 & 7)) as U8)
+			dst.Push((48 + (v & 7)) as U8)
+		} else {
+			dst.Push(b)
+		}
+		i += 1
+	}
+	dst.Push(b')')
+}
+
+struct Utf8Step {
+	cp: U32
+	nextIdx: I64
+}
+
+/// Decodes one UTF-8 scalar from `s` starting at byte offset `idx`.
+/// Returns `Utf8Step { cp, nextIdx }`. Invalid sequences emit U+FFFD and advance by 1 byte.
+fun DecodeUtf8Next(s: String, idx: I64) -> Utf8Step {
+	let n = s.Len()
+	if idx >= n { return Utf8Step{ cp: 0u32; nextIdx: n } }
+	let b0 = s.ByteAt(idx) as U32
+	if b0 < 0x80u32 { return Utf8Step{ cp: b0; nextIdx: idx + 1 } }
+	if b0 >= 0xC2u32 && b0 <= 0xDFu32 && idx + 1 < n {
+		let b1 = s.ByteAt(idx + 1) as U32
+		if b1 & 0xC0u32 == 0x80u32 {
+			let cp = (b0 & 0x1Fu32) << 6 | b1 & 0x3Fu32
+			return Utf8Step{ cp: cp; nextIdx: idx + 2 }
+		}
+	} else if b0 >= 0xE0u32 && b0 <= 0xEFu32 && idx + 2 < n {
+		let b1 = s.ByteAt(idx + 1) as U32
+		let b2 = s.ByteAt(idx + 2) as U32
+		if b1 & 0xC0u32 == 0x80u32 && b2 & 0xC0u32 == 0x80u32 {
+			let cp = (b0 & 0x0Fu32) << 12 | (b1 & 0x3Fu32) << 6 | b2 & 0x3Fu32
+			if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+				return Utf8Step{ cp: cp; nextIdx: idx + 3 }
+			}
+		}
+	} else if b0 >= 0xF0u32 && b0 <= 0xF4u32 && idx + 3 < n {
+		let b1 = s.ByteAt(idx + 1) as U32
+		let b2 = s.ByteAt(idx + 2) as U32
+		let b3 = s.ByteAt(idx + 3) as U32
+		if b1 & 0xC0u32 == 0x80u32 && b2 & 0xC0u32 == 0x80u32 && b3 & 0xC0u32 == 0x80u32 {
+			let cp = (b0 & 0x07u32) << 18 | (b1 & 0x3Fu32) << 12 | (b2 & 0x3Fu32) << 6 | b3 & 0x3Fu32
+			if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+				return Utf8Step{ cp: cp; nextIdx: idx + 4 }
+			}
+		}
+	}
+	Utf8Step{ cp: 0xFFFDu32; nextIdx: idx + 1 }
+}
+
+/// Appends a PDF text string: escaped literal for pure ASCII, `<FEFF...>` UTF-16BE hex otherwise.
+fun AppendPdfTextString(dst: List[U8], s: String) {
+	if IsAscii(s) {
+		AppendEscapedPdfString(dst, s)
+		return
+	}
+	dst.Push(b'<')
+	AppendStr(dst, "FEFF")
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let step = DecodeUtf8Next(s, i)
+		let cp = step.cp
+		i = step.nextIdx
+		if cp <= 0xFFFFu32 {
+			AppendHexU16(dst, cp)
+		} else {
+			let v = cp - 0x10000u32
+			let hi = 0xD800u32 | v >> 10
+			let lo = 0xDC00u32 | v & 0x3FFu32
+			AppendHexU16(dst, hi)
+			AppendHexU16(dst, lo)
+		}
+	}
+	dst.Push(b'>')
+}
+
+/// Sanitizes a PostScript font name to safe PDF Name characters (`A-Z`, `a-z`, `0-9`, `-`, `_`).
+fun SanitizePdfName(raw: String, fallback: String) -> String {
+	let sb = StringBuilder.New()
+	let n = raw.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		let isAlpha = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z'
+		let isDigit = b >= b'0' && b <= b'9'
+		if isAlpha || isDigit || b == b'-' || b == b'_' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	let built = sb.Build()
+	if built.Len() == 0 {
+		fallback
+	} else {
+		built
+	}
+}
+
+/// Returns `true` when `name` is one of the supported Standard-14 WinAnsi font names.
+fun IsStandardFont(name: String) -> Bool {
+	name == "Helvetica" || name == "Helvetica-Bold" || name == "Times-Roman" || name == "Courier"
+}
+
+/// Estimates text advance width in points for a Standard-14 font.
+fun MeasureStandardText(fontName: String, text: String, sizePt: F64) -> F64 {
+	if fontName == "Courier" { return text.Len() as F64 * 0.6 * sizePt }
+	var total: F64 = 0.0
+	let n = text.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = text.ByteAt(i) as I64
+		var w: I64 = 55
+		if b >= 32 && b <= 126 {
+			w = HELVETICA_WIDTHS[b - 32] as I64
+		}
+		if fontName == "Helvetica-Bold" {
+			w = w + 3
+		}
+		total += w as F64 / 100.0 * sizePt
+		i += 1
+	}
+	total
+}
+
+/// Sorts `items` ascending by `gid` using in-place merge-free bottom-up sort (safe for small-to-large CJK sets).
+fun SortUsedGlyphs(items: List[UsedGlyph]) {
+	let n = items.Len()
+	if n <= 1 { return }
+	let tmp = List[UsedGlyph].WithCapacity(n)
+	var k: I64 = 0
+	for k < n {
+		tmp.Push(UsedGlyph{ gid: 0u32; codepoint: 0u32 })
+		k += 1
+	}
+	var width: I64 = 1
+	for width < n {
+		var left: I64 = 0
+		for left < n {
+			var mid = left + width
+			if mid > n {
+				mid = n
+			}
+			var right = left + width * 2
+			if right > n {
+				right = n
+			}
+			var i = left
+			var j = mid
+			var out = left
+			for i < mid && j < right {
+				if items[i].gid <= items[j].gid {
+					tmp[out] = items[i]
+					i += 1
+				} else {
+					tmp[out] = items[j]
+					j += 1
+				}
+				out += 1
+			}
+			for i < mid {
+				tmp[out] = items[i]
+				i += 1
+				out += 1
+			}
+			for j < right {
+				tmp[out] = items[j]
+				j += 1
+				out += 1
+			}
+			var p = left
+			for p < right {
+				items[p] = tmp[p]
+				p += 1
+			}
+			left += width * 2
+		}
+		width *= 2
+	}
+}

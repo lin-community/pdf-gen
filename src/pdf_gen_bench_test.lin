@@ -1,0 +1,154 @@
+//! Performance benchmarks for `pdf-gen` (`@file:When(BuildTarget.IS_TEST)`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.testing
+
+fun B_MakeTableRows(count: I64) -> List[List[String]] {
+	let rows = List[List[String]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		rows.Push([i.ToString(), "Item-" + (i % 50).ToString(), "Sample payload row " + i.ToString(), (i * 17).ToString(), "OK"])
+		i += 1
+	}
+	rows
+}
+
+@Bench
+fun BenchGen10PageText(b: ^testing.Bench) {
+	let lines: List[String] = ["PDF 1.4 generation benchmark line alpha 1234567890", "Pure-Lin arena writer with exact 10-digit xref offsets", "Standard-14 WinAnsi Helvetica font layout throughput", "Deterministic escaping for (parens) and \\backslash\\"]
+	let sink = box 0
+	b.Iter(() => {
+		var doc = match PdfDoc.New(PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => panic ("BenchGen10PageText: " + e.ToString())
+		}
+		var p: I64 = 0
+		for p < 10 {
+			let pg = match doc.AddPage(PageSize.A4()) {
+				.Ok(v) => v
+				.Err(e) => panic ("BenchGen10PageText page: " + e.ToString())
+			}
+			var li: I64 = 0
+			for li < 20 {
+				let txt = lines[(p + li) % lines.Len()]
+				match doc.DrawText(pg, 48.0, 780.0 - li as F64 * 28.0, txt, 11.0, PdfColor.Black()) {
+					.Ok(_) => {}
+					.Err(e) => panic ("BenchGen10PageText draw: " + e.ToString())
+				}
+				li += 1
+			}
+			p += 1
+		}
+		let pdf = match doc.Render() {
+			.Ok(out) => out
+			.Err(e) => panic ("BenchGen10PageText render: " + e.ToString())
+		}
+		*sink = *sink + pdf.Len()
+	})
+	b.Keep(*sink)
+	if *sink <= 0 {
+		panic "BenchGen10PageText sink not consumed"
+	}
+}
+
+@Bench
+fun BenchGen20PageTable(b: ^testing.Bench) {
+	let headers: List[String] = ["ID", "Name", "Description", "Amount", "Status"]
+	let rows = B_MakeTableRows(580)
+	let sink = box 0
+	b.Iter(() => {
+		var doc = match PdfDoc.New(PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => panic ("BenchGen20PageTable: " + e.ToString())
+		}
+		match doc.AddTable(PageSize.A4(), TableSpec{
+			headers: headers
+			rows: rows
+			fontSize: 9.5
+			headerFontSize: 10.0
+			marginPt: 36.0
+			rowPaddingPt: 4.5
+			lineHeightFactor: 1.3
+			repeatHeader: true
+		}) {
+			.Ok(_) => {}
+			.Err(e) => panic ("BenchGen20PageTable addTable: " + e.ToString())
+		}
+		let pdf = match doc.Render() {
+			.Ok(out) => out
+			.Err(e) => panic ("BenchGen20PageTable render: " + e.ToString())
+		}
+		*sink = *sink + pdf.Len() + doc.PageCount()
+	})
+	b.Keep(*sink)
+	if *sink <= 0 {
+		panic "BenchGen20PageTable sink not consumed"
+	}
+}
+
+@Bench
+fun BenchFlateStream64KB(b: ^testing.Bench) {
+	let payload = List[U8].WithCapacity(65536)
+	let pat = "BT /StdH 10 Tf 1 0 0 1 36 780 Tm (PDF stream benchmark payload 0123456789) Tj ET\n"
+	for payload.Len() + pat.Len() <= 65536 {
+		AppendStr(payload, pat)
+	}
+	for payload.Len() < 65536 {
+		payload.Push(b' ')
+	}
+	b.SetBytes(payload.Len())
+	let sink = box 0
+	b.Iter(() => {
+		let z = gzip.ZlibCompress(payload)
+		*sink = *sink + z.Len()
+	})
+	b.Keep(*sink)
+	if *sink <= 0 {
+		panic "BenchFlateStream64KB sink not consumed"
+	}
+}
+
+@Bench
+fun BenchEmbedImage(b: ^testing.Bench) {
+	let imgW: I64 = 128
+	let imgH: I64 = 128
+	let rgb = List[U8].WithCapacity(imgW * imgH * 3)
+	var y: I64 = 0
+	for y < imgH {
+		var x: I64 = 0
+		for x < imgW {
+			rgb.Push((x * 2 & 255) as U8)
+			rgb.Push((y * 2 & 255) as U8)
+			rgb.Push((x + y & 255) as U8)
+			x += 1
+		}
+		y += 1
+	}
+	b.SetBytes(rgb.Len())
+	let sink = box 0
+	b.Iter(() => {
+		var doc = match PdfDoc.New(PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => panic ("BenchEmbedImage: " + e.ToString())
+		}
+		let pg = match doc.AddPage(PageSize.A4()) {
+			.Ok(v) => v
+			.Err(e) => panic ("BenchEmbedImage page: " + e.ToString())
+		}
+		match doc.DrawImageRgb(pg, 36.0, 500.0, 128.0, 128.0, imgW, imgH, rgb.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => panic ("BenchEmbedImage draw: " + e.ToString())
+		}
+		let pdf = match doc.Render() {
+			.Ok(out) => out
+			.Err(e) => panic ("BenchEmbedImage render: " + e.ToString())
+		}
+		*sink = *sink + pdf.Len()
+	})
+	b.Keep(*sink)
+	if *sink <= 0 {
+		panic "BenchEmbedImage sink not consumed"
+	}
+}

@@ -1,0 +1,147 @@
+//! Public configuration, geometry, color, table, and internal object arena types.
+
+/// Pre-allocation safety limits enforced across `PdfDoc` construction and rendering.
+pub struct PdfLimits {
+	pub maxPages: I64 = 2000
+	pub maxObjects: I64 = 50000
+	pub maxImageDim: I64 = 4096
+	pub maxFontBytes: I64 = 16777216
+}
+
+def PdfLimits {
+	/// Returns default safety limits suitable for server-side PDF generation.
+	pub fun Default() -> PdfLimits {
+		PdfLimits{}
+	}
+}
+
+/// Page dimensions in PDF points (`1 pt = 1/72 inch`).
+pub struct PageSize {
+	pub widthPt: F64
+	pub heightPt: F64
+}
+
+def PageSize {
+	/// ISO A4 portrait (`210mm x 297mm`, approximately `595.276 x 841.890 pt`).
+	pub fun A4() -> PageSize {
+		PageSize{ widthPt: 595.276; heightPt: 841.890 }
+	}
+
+	/// US Letter portrait (`8.5in x 11in`, `612 x 792 pt`).
+	pub fun Letter() -> PageSize {
+		PageSize{ widthPt: 612.0; heightPt: 792.0 }
+	}
+
+	/// Custom page dimensions in PDF points (validated on `AddPage` / `AddTable`).
+	pub fun Custom(wPt: F64, hPt: F64) -> PageSize {
+		PageSize{ widthPt: wPt; heightPt: hPt }
+	}
+}
+
+/// DeviceRGB color with components in `[0.0, 1.0]`.
+pub struct PdfColor {
+	pub r: F64
+	pub g: F64
+	pub b: F64
+}
+
+def PdfColor {
+	/// Creates a `PdfColor` from red, green, and blue components in `[0.0, 1.0]`.
+	pub fun Rgb(r: F64, g: F64, b: F64) -> PdfColor {
+		PdfColor{ r: r; g: g; b: b }
+	}
+
+	/// Pure black (`0, 0, 0`).
+	pub fun Black() -> PdfColor {
+		PdfColor{ r: 0.0; g: 0.0; b: 0.0 }
+	}
+
+	/// Pure white (`1, 1, 1`).
+	pub fun White() -> PdfColor {
+		PdfColor{ r: 1.0; g: 1.0; b: 1.0 }
+	}
+
+	/// Neutral gray (`v, v, v`).
+	pub fun Gray(v: F64) -> PdfColor {
+		PdfColor{ r: v; g: v; b: v }
+	}
+}
+
+/// Horizontal text alignment inside table columns.
+pub enum TableAlign {
+	Left
+	Center
+	Right
+}
+
+/// Configuration for `PdfDoc.AddTable` automatic paginated table layout.
+///
+/// Defaults follow the Lin Cyan Editorial modern business preset (`21b` §2.2):
+/// `#F1F5F9` header fill, crisp `#0F172A` text, subtle `#F8FAFC` zebra rows,
+/// `#E2E8F0` borders, and `1.45×` line height.
+pub struct TableSpec {
+	pub headers: List[String]
+	pub rows: List[List[String]]
+	pub colWidths: List[F64] = []
+	/// Optional per-column horizontal alignment (empty defaults all columns to `Left`).
+	pub colAligns: List[TableAlign] = []
+	/// Registered font name (empty uses the document's active font).
+	pub fontName: String = ""
+	pub fontSize: F64 = 10.0
+	pub headerFontSize: F64 = 10.5
+	pub marginPt: F64 = 36.0
+	pub rowPaddingPt: F64 = 5.0
+	pub lineHeightFactor: F64 = 1.45
+	pub borderColor: PdfColor = PdfColor{ r: 0.886; g: 0.910; b: 0.941 }
+	pub headerBgColor: PdfColor = PdfColor{ r: 0.945; g: 0.961; b: 0.976 }
+	pub headerTextColor: PdfColor = PdfColor{ r: 0.059; g: 0.090; b: 0.165 }
+	pub zebraBgColor: PdfColor = PdfColor{ r: 0.973; g: 0.980; b: 0.988 }
+	pub zebraEnabled: Bool = true
+	pub textColor: PdfColor = PdfColor{ r: 0.059; g: 0.090; b: 0.165 }
+	pub repeatHeader: Bool = true
+	/// Optional running header title drawn above a thin `#E2E8F0` divider line.
+	pub headerText: String = ""
+	/// Optional left-aligned running footer caption.
+	pub footerText: String = ""
+	/// When `true`, draws right-aligned `Page X / Y` in the running footer.
+	pub showPageNumbers: Bool = false
+}
+
+/// One indirect object stored inside the flat PDF object arena (`ObjId = index + 1`).
+struct PdfObj {
+	header: List[U8]
+	stream: List[U8]
+	hasStream: Bool
+}
+
+/// Resource mapping entry connecting a page resource name (e.g. `F1` or `Im1`) to an object ID.
+struct ResRef {
+	resName: String
+	objId: I32
+}
+
+/// Per-page drawing state before `Render()` materializes indirect PDF objects.
+struct PdfPageData {
+	widthPt: F64
+	heightPt: F64
+	content: List[U8]
+	usedStdFonts: List[String]
+	usedEmbedFonts: List[I64]
+	usedImages: List[I64]
+}
+
+/// Embedded image XObject awaiting serialization into the PDF arena.
+struct PdfImageEntry {
+	resName: String
+	width: I64
+	height: I64
+	rgb: List[U8]
+	alpha: List[U8]
+	hasAlpha: Bool
+}
+
+/// Mapping from a used 2-byte glyph ID to its Unicode codepoint for `/ToUnicode` and `/W`.
+struct UsedGlyph {
+	gid: U32
+	codepoint: U32
+}

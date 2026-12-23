@@ -1,0 +1,533 @@
+//! 4-layer test suite for `pdf-gen`: --race concurrency, Layer 1 functional,
+//! Layer 2 adversarial, and Layer 3 stress (50 pages x 30 rows x 6 cols CJK+ASCII).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.path
+import std.testing
+
+fun T_KindName(k: PdfErrorKind) -> String {
+	match k {
+		.InvalidConfig => "InvalidConfig"
+		.InvalidCoord => "InvalidCoord"
+		.LimitExceeded => "LimitExceeded"
+		.FontError => "FontError"
+		.Io => "Io"
+	}
+}
+
+fun T_AssertErrKind(t: ^testing.Test, actual: PdfErrorKind, expected: PdfErrorKind, label: String) {
+	t.Equal(T_KindName(actual), T_KindName(expected), label)
+}
+
+fun T_MustDoc(t: ^testing.Test, limits: PdfLimits) -> PdfDoc {
+	match PdfDoc.New(limits) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("PdfDoc.New failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun T_MustPage(t: ^testing.Test, var doc: PdfDoc, size: PageSize) -> I32 {
+	match doc.AddPage(size) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("AddPage failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun T_MustRender(t: ^testing.Test, doc: PdfDoc) -> List[U8] {
+	match doc.Render() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Render failed: " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun T_MustValidate(t: ^testing.Test, pdf: List[U8], label: String) -> ValidatedPdf {
+	match V_ValidatePdf(pdf, 16 * 1024 * 1024) {
+		.Ok(v) => v
+		.Err(msg) => {
+			t.Fail(label + ": invalid PDF: " + msg)
+			panic "unreachable"
+		}
+	}
+}
+
+// --- Layer 1: Functional correctness & PDF 1.4 self-verifier ---
+
+@Test
+fun TestStandardFontsAndPrimitives(t: ^testing.Test) {
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	doc.SetTitle("Report (Q4) \\ 2026")
+	doc.SetAuthor("pdf-gen 测试作者")
+	let p = T_MustPage(t, var doc, PageSize.Letter())
+	t.Equal(doc.PageCount(), 1, "page count")
+	match doc.DrawTextWithFont(p, "Helvetica", 50.0, 740.0, "Hello PDF 1.4 (escaped) \\ ok!", 16.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Helvetica text: " + e.ToString())
+	}
+	match doc.DrawTextWithFont(p, "Helvetica-Bold", 50.0, 710.0, "Bold Title", 14.0, PdfColor.Rgb(0.1, 0.2, 0.7)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Helvetica-Bold text: " + e.ToString())
+	}
+	match doc.DrawTextWithFont(p, "Times-Roman", 50.0, 680.0, "Serif sample", 12.0, PdfColor.Gray(0.25)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Times-Roman text: " + e.ToString())
+	}
+	match doc.DrawTextWithFont(p, "Courier", 50.0, 650.0, "Monospace 12345", 11.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Courier text: " + e.ToString())
+	}
+	match doc.DrawLine(p, 50.0, 635.0, 550.0, 635.0, 1.5, PdfColor.Rgb(0.8, 0.1, 0.1)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawLine: " + e.ToString())
+	}
+	match doc.DrawRect(p, 50.0, 560.0, 120.0, 60.0, true, true, 1.0, PdfColor.Rgb(0.9, 0.95, 1.0), PdfColor.Rgb(0.1, 0.3, 0.6)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawRect both: " + e.ToString())
+	}
+	match doc.DrawRect(p, 200.0, 560.0, 80.0, 60.0, true, false, 0.0, PdfColor.Gray(0.8), PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawRect fill: " + e.ToString())
+	}
+	match doc.DrawRect(p, 300.0, 560.0, 80.0, 60.0, false, true, 2.0, PdfColor.Black(), PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawRect stroke: " + e.ToString())
+	}
+	match doc.DrawRect(p, 400.0, 560.0, 40.0, 40.0, false, false, 0.0, PdfColor.Black(), PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawRect noop: " + e.ToString())
+	}
+
+	let pdf1 = T_MustRender(t, doc)
+	let pdf2 = T_MustRender(t, doc)
+	t.Assert(V_BytesEqual(pdf1, pdf2), "Render must be deterministic/idempotent")
+
+	let v = T_MustValidate(t, pdf1, "StandardFontsAndPrimitives")
+	t.Assert(v.streamCount == 1 && v.flateStreamCount == 1, "expected 1 FlateDecode content stream")
+	t.Assert(V_AnyHeaderContains(v, "/Title (Report \\(Q4\\) \\\\ 2026)"), "escaped ASCII Title")
+	t.Assert(V_AnyHeaderContains(v, "/Author <FEFF"), "UTF-16BE CJK Author")
+	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Helvetica"), "Helvetica font dict")
+	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Helvetica-Bold"), "Helvetica-Bold font dict")
+	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Times-Roman"), "Times-Roman font dict")
+	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Courier"), "Courier font dict")
+	t.Assert(V_AnyHeaderContains(v, "/Count 1"), "Pages count 1")
+	t.Assert(V_AnyStreamContains(v, "(Hello PDF 1.4 \\(escaped\\) \\\\ ok!) Tj"), "escaped text operator")
+	t.Assert(V_AnyStreamContains(v, "re B Q"), "fill+stroke rect operator")
+}
+
+@Test
+fun TestCjkType0FontEmbeddingSpec(t: ^testing.Test) {
+	let fontBytes = T_BuildTestCjkFont(T_DefaultCjkCodepoints())
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	match doc.AddFont("TestCJK", fontBytes) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddFont failed: " + e.ToString())
+	}
+	match doc.UseFont("TestCJK") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("UseFont failed: " + e.ToString())
+	}
+	let p = T_MustPage(t, var doc, PageSize.A4())
+	match doc.DrawText(p, 50.0, 760.0, "中文测试 Hello 2026!", 14.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawText CJK failed: " + e.ToString())
+	}
+	let pdf = T_MustRender(t, doc)
+	let v = T_MustValidate(t, pdf, "CjkType0FontEmbeddingSpec")
+	t.Assert(V_AnyHeaderContains(v, "/Subtype /Type0"), "must emit Type0 font")
+	t.Assert(V_AnyHeaderContains(v, "/Encoding /Identity-H"), "must use Identity-H")
+	t.Assert(V_AnyHeaderContains(v, "/Subtype /CIDFontType2"), "must emit CIDFontType2")
+	t.Assert(V_AnyHeaderContains(v, "/CIDToGIDMap /Identity"), "must set CIDToGIDMap /Identity")
+	t.Assert(V_AnyHeaderContains(v, "/FontFile2 "), "must reference FontFile2")
+	t.Assert(V_AnyHeaderContains(v, "/Length1 " + fontBytes.Len().ToString()), "FontFile2 Length1 must equal raw font byte length")
+	t.Assert(V_AnyHeaderContains(v, "/W ["), "CIDFontType2 must emit /W widths")
+	t.Assert(V_AnyHeaderContains(v, "/ToUnicode "), "Type0 must reference ToUnicode CMap")
+	t.Assert(V_AnyStreamContains(v, "beginbfchar"), "ToUnicode must contain beginbfchar")
+	t.Assert(V_AnyStreamContains(v, "<4E2D>"), "ToUnicode must map 中 (U+4E2D)")
+	t.Assert(V_AnyStreamContains(v, "<6587>"), "ToUnicode must map 文 (U+6587)")
+	t.Assert(V_AnyStreamContains(v, " Tj ET"), "content stream must draw hex GID Tj")
+	t.Assert(!V_AnyStreamContains(v, "中文测试"), "content stream must NOT embed raw UTF-8 CJK bytes")
+
+	// Verify FontFile2 decompressed bytes match the original TrueType bytes verbatim.
+	var foundRawFont = false
+	var si: I64 = 0
+	for si < v.decompressedStreams.Len() {
+		if V_BytesEqual(v.decompressedStreams[si], fontBytes) {
+			foundRawFont = true
+			break
+		}
+		si += 1
+	}
+	t.Assert(foundRawFont, "decompressed FontFile2 stream must equal original font bytes")
+}
+
+@Test
+fun TestToUnicodeChunkingOver100Glyphs(t: ^testing.Test) {
+	let extras: List[I64] = []
+	var cp: I64 = 0x4E00
+	for cp < 0x4E00 + 30 {
+		extras.Push(cp)
+		cp += 1
+	}
+	let fontBytes = T_BuildTestCjkFont(extras)
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	match doc.AddFont("Big", fontBytes) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddFont: " + e.ToString())
+	}
+	let p = T_MustPage(t, var doc, PageSize.A4())
+	// Use all 95 printable ASCII + 20 CJK = 115 unique glyphs (> 100!).
+	let sb = StringBuilder.New()
+	var a: I64 = 32
+	for a <= 126 {
+		sb.AppendByte(a as U8)
+		a += 1
+	}
+	sb.Append("一丁七万丈三上下不与丐丑专且世丘丙业丛东")
+	match doc.DrawTextWithFont(p, "Big", 36.0, 760.0, sb.Build(), 10.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawTextWithFont: " + e.ToString())
+	}
+	let pdf = T_MustRender(t, doc)
+	let v = T_MustValidate(t, pdf, "ToUnicodeChunkingOver100Glyphs")
+	t.Assert(V_AnyStreamContains(v, "100 beginbfchar"), "first CMap chunk must cap at 100")
+	t.Assert(V_AnyStreamContains(v, "15 beginbfchar"), "second CMap chunk must hold remaining 15")
+}
+
+@Test
+fun TestImagesRgbAndRgbaAndUncompressed(t: ^testing.Test) {
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	let p = T_MustPage(t, var doc, PageSize.A4())
+	let rgb: List[U8] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8]
+	let rgba: List[U8] = [255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 64u8, 255u8, 255u8, 0u8, 0u8]
+	match doc.DrawImageRgb(p, 40.0, 600.0, 64.0, 64.0, 2, 2, rgb.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawImageRgb: " + e.ToString())
+	}
+	match doc.DrawImageRgba(p, 120.0, 600.0, 64.0, 64.0, 2, 2, rgba.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawImageRgba: " + e.ToString())
+	}
+	let pdf = T_MustRender(t, doc)
+	let v = T_MustValidate(t, pdf, "ImagesRgbAndRgba")
+	t.Assert(V_AnyHeaderContains(v, "/ColorSpace /DeviceRGB"), "RGB image")
+	t.Assert(V_AnyHeaderContains(v, "/ColorSpace /DeviceGray"), "RGBA SMask alpha plane")
+	t.Assert(V_AnyHeaderContains(v, "/SMask "), "RGBA image references SMask")
+	var foundRgb = false
+	var si: I64 = 0
+	for si < v.decompressedStreams.Len() {
+		if V_BytesEqual(v.decompressedStreams[si], rgb) {
+			foundRgb = true
+		}
+		si += 1
+	}
+	t.Assert(foundRgb, "decompressed RGB XObject matches input bytes")
+
+	// Uncompressed mode check
+	doc.SetCompression(false)
+	let rawPdf = T_MustRender(t, doc)
+	let rv = T_MustValidate(t, rawPdf, "UncompressedPdf")
+	t.Equal(rv.flateStreamCount, 0, "uncompressed PDF must have 0 FlateDecode streams")
+}
+
+@Test
+fun TestWriteToFileTempDir(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let outPath = path.Path.New(dir).Join("sample.pdf").AsString()
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	let p = T_MustPage(t, var doc, PageSize.A4())
+	match doc.DrawText(p, 50.0, 750.0, "Saved to disk", 12.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawText: " + e.ToString())
+	}
+	match doc.WriteToFile(outPath) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteToFile failed: " + e.ToString())
+	}
+	let diskBytes = match fs.ReadBytes(outPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ReadBytes failed: " + e.ToString())
+			let empty: List[U8] = []
+			empty
+		}
+	}
+	let memBytes = T_MustRender(t, doc)
+	t.Assert(V_BytesEqual(diskBytes, memBytes), "disk PDF bytes must match Render()")
+	_ = T_MustValidate(t, diskBytes, "WriteToFile")
+	t.Assert(!fs.Exists(outPath + ".tmp"), "temp file must be renamed away")
+}
+
+// --- Layer 2: Adversarial & boundary matrix ---
+
+@Test
+fun TestAdversarialRejections(t: ^testing.Test) {
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	let p = T_MustPage(t, var doc, PageSize.A4())
+
+	// Non-ASCII rejected on Standard-14 WinAnsi font.
+	match doc.DrawText(p, 50.0, 700.0, "你好世界", 12.0, PdfColor.Black()) {
+		.Ok(_) => t.Fail("Standard-14 must reject raw UTF-8 CJK")
+		.Err(e) => T_AssertErrKind(t, e.kind, .FontError, "WinAnsi non-ASCII")
+	}
+	// Control byte rejected on Standard-14 font.
+	match doc.DrawText(p, 50.0, 700.0, "bad\nline", 12.0, PdfColor.Black()) {
+		.Ok(_) => t.Fail("Standard-14 must reject newline control byte")
+		.Err(e) => T_AssertErrKind(t, e.kind, .FontError, "WinAnsi control byte")
+	}
+	// NaN / Inf coordinates rejected.
+	let nan = 0.0 / 0.0
+	let inf = 1.0 / 0.0
+	match doc.DrawText(p, nan, 700.0, "x", 12.0, PdfColor.Black()) {
+		.Ok(_) => t.Fail("NaN x must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "NaN x")
+	}
+	match doc.DrawLine(p, 0.0, 0.0, inf, 10.0, 1.0, PdfColor.Black()) {
+		.Ok(_) => t.Fail("Inf x2 must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "Inf x2")
+	}
+	match doc.DrawRect(p, 0.0, 0.0, -5.0, 10.0, true, false, 1.0, PdfColor.Black(), PdfColor.Black()) {
+		.Ok(_) => t.Fail("negative rect width must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "negative width")
+	}
+	match doc.AddPage(PageSize.Custom(0.0, 100.0)) {
+		.Ok(_) => t.Fail("zero page width must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "zero page width")
+	}
+	match doc.AddPage(PageSize.Custom(100.0, -10.0)) {
+		.Ok(_) => t.Fail("negative page height must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "negative page height")
+	}
+	match doc.DrawText(p, 10.0, 10.0, "x", 12.0, PdfColor.Rgb(1.5, 0.0, 0.0)) {
+		.Ok(_) => t.Fail("color > 1.0 must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidCoord, "color > 1")
+	}
+	// Bad page index.
+	match doc.DrawText(99, 10.0, 10.0, "x", 12.0, PdfColor.Black()) {
+		.Ok(_) => t.Fail("bad page index must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "bad page index")
+	}
+	// Corrupt font & Standard-14 override rejection.
+	match doc.AddFont("Helvetica", [1u8, 2u8, 3u8]) {
+		.Ok(_) => t.Fail("cannot override Standard-14")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "override Standard-14")
+	}
+	match doc.AddFont("Bad", [0u8, 1u8, 2u8, 3u8]) {
+		.Ok(_) => t.Fail("corrupt font must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .FontError, "corrupt font")
+	}
+	// Image length mismatch.
+	let shortRgb: List[U8] = [1u8, 2u8, 3u8]
+	match doc.DrawImageRgb(p, 0.0, 0.0, 10.0, 10.0, 2, 2, shortRgb.AsSlice()) {
+		.Ok(_) => t.Fail("short rgb must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "short rgb")
+	}
+	// Empty table headers & mismatched colWidths.
+	match doc.AddTable(PageSize.A4(), TableSpec{ headers: []; rows: [] }) {
+		.Ok(_) => t.Fail("empty headers must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "empty headers")
+	}
+	match doc.AddTable(PageSize.A4(), TableSpec{ headers: ["A", "B"]; rows: []; colWidths: [100.0] }) {
+		.Ok(_) => t.Fail("mismatched colWidths must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "mismatched colWidths")
+	}
+}
+
+@Test
+fun TestLimitsTwoSidedBoundaries(t: ^testing.Test) {
+	// maxPages boundary: 2 allowed, 3rd rejected.
+	var docP = T_MustDoc(t, PdfLimits{
+		maxPages: 2
+		maxObjects: 100
+		maxImageDim: 4
+		maxFontBytes: 100
+	})
+	_ = T_MustPage(t, var docP, PageSize.A4())
+	_ = T_MustPage(t, var docP, PageSize.A4())
+	match docP.AddPage(PageSize.A4()) {
+		.Ok(_) => t.Fail("page limit+1 must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .LimitExceeded, "maxPages+1")
+	}
+
+	// maxImageDim boundary: 4x4 allowed, 5x4 rejected.
+	let px4 = List[U8].WithCapacity(4 * 4 * 3)
+	var i: I64 = 0
+	for i < 4 * 4 * 3 {
+		px4.Push(128u8)
+		i += 1
+	}
+	match docP.DrawImageRgb(0, 10.0, 10.0, 10.0, 10.0, 4, 4, px4.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("maxImageDim exact should pass: " + e.ToString())
+	}
+	let px5 = List[U8].WithCapacity(5 * 4 * 3)
+	i = 0
+	for i < 5 * 4 * 3 {
+		px5.Push(128u8)
+		i += 1
+	}
+	match docP.DrawImageRgb(0, 10.0, 10.0, 10.0, 10.0, 5, 4, px5.AsSlice()) {
+		.Ok(_) => t.Fail("maxImageDim+1 must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .LimitExceeded, "maxImageDim+1")
+	}
+
+	// maxFontBytes boundary.
+	let fontBytes = T_BuildTestCjkFont(T_DefaultCjkCodepoints())
+	var docF = T_MustDoc(t, PdfLimits{
+		maxPages: 4
+		maxObjects: 100
+		maxImageDim: 4
+		maxFontBytes: fontBytes.Len() - 1
+	})
+	match docF.AddFont("TooBig", fontBytes) {
+		.Ok(_) => t.Fail("maxFontBytes+1 must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .LimitExceeded, "maxFontBytes+1")
+	}
+
+	// maxObjects boundary: Catalog + Pages + Info + 2*pages => 1 page needs 5 objects.
+	var docO = T_MustDoc(t, PdfLimits{
+		maxPages: 4
+		maxObjects: 4
+		maxImageDim: 4
+		maxFontBytes: 1000
+	})
+	_ = T_MustPage(t, var docO, PageSize.A4())
+	match docO.Render() {
+		.Ok(_) => t.Fail("maxObjects=4 must fail rendering 1 page")
+		.Err(e) => T_AssertErrKind(t, e.kind, .LimitExceeded, "maxObjects")
+	}
+}
+
+// --- Layer 3a: Stress test — 50 pages x 30 rows x 6 cols CJK+ASCII table + embedded image ---
+
+@Test
+fun TestStress50PageCjkTableAndImage(t: ^testing.Test) {
+	let fontBytes = T_BuildTestCjkFont(T_DefaultCjkCodepoints())
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	doc.SetTitle("中文压测报告 50页")
+	match doc.AddFont("CJK", fontBytes) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddFont: " + e.ToString())
+	}
+	match doc.UseFont("CJK") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("UseFont: " + e.ToString())
+	}
+	let headers: List[String] = ["编号ID", "名称Name", "数据Data", "数值Value", "合计Sum", "备注Note"]
+	let rows = List[List[String]].WithCapacity(1500)
+	// Row height ~23pt on A4 (usable height 769pt => 1 header + ~30 body rows per page => ~50 pages).
+	var r: I64 = 0
+	for r < 1500 {
+		let row: List[String] = [r.ToString(), "测试-" + r.ToString(), "中文数据 " + (r % 100).ToString(), (r * 13).ToString(), (r * 13 + 7).ToString(), "备注OK"]
+		rows.Push(row)
+		r += 1
+	}
+	match doc.AddTable(PageSize.A4(), TableSpec{
+		headers: headers
+		rows: rows
+		fontName: "CJK"
+		fontSize: 10.0
+		headerFontSize: 10.5
+		marginPt: 36.0
+		rowPaddingPt: 5.0
+		lineHeightFactor: 1.3
+		repeatHeader: true
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddTable 1500 rows: " + e.ToString())
+	}
+	// Embed an RGB24 gradient image on page 0.
+	let imgW: I64 = 32
+	let imgH: I64 = 32
+	let rgb = List[U8].WithCapacity(imgW * imgH * 3)
+	var y: I64 = 0
+	for y < imgH {
+		var x: I64 = 0
+		for x < imgW {
+			rgb.Push((x * 8) as U8)
+			rgb.Push((y * 8) as U8)
+			rgb.Push(((x + y) * 4) as U8)
+			x += 1
+		}
+		y += 1
+	}
+	match doc.DrawImageRgb(0, 520.0, 4.0, 28.0, 28.0, imgW, imgH, rgb.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawImageRgb: " + e.ToString())
+	}
+	t.Assert(doc.PageCount() >= 45 && doc.PageCount() <= 60, "expected ~50 pages, got " + doc.PageCount().ToString())
+	let pdf = T_MustRender(t, doc)
+	let v = T_MustValidate(t, pdf, "Stress50PageCjkTableAndImage")
+	t.Assert(v.objectCount >= 100, "expected >= 100 PDF objects")
+	t.Assert(V_AnyHeaderContains(v, "/Subtype /Type0"), "Type0 CJK font present")
+	t.Assert(V_AnyHeaderContains(v, "/Subtype /Image"), "Image XObject present")
+}
+
+@Test
+fun TestEditorialTablePresetHeaderFooterAlignAndZebra(t: ^testing.Test) {
+	// Verify default TableSpec matches 21b §2.2 Lin Cyan Editorial preset.
+	let defaults = TableSpec{ headers: ["Item"]; rows: [] }
+	t.Equal(defaults.lineHeightFactor, 1.45, "default lineHeightFactor 1.45")
+	t.Equal(defaults.zebraEnabled, true, "zebra enabled by default")
+	t.Equal(defaults.headerBgColor.r, 0.945, "header #F1F5F9 r")
+	t.Equal(defaults.headerBgColor.g, 0.961, "header #F1F5F9 g")
+	t.Equal(defaults.headerBgColor.b, 0.976, "header #F1F5F9 b")
+	t.Equal(defaults.zebraBgColor.r, 0.973, "zebra #F8FAFC r")
+	t.Equal(defaults.zebraBgColor.g, 0.980, "zebra #F8FAFC g")
+	t.Equal(defaults.zebraBgColor.b, 0.988, "zebra #F8FAFC b")
+
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	let rows: List[List[String]] = []
+	var i: I64 = 0
+	for i < 45 {
+		rows.Push(["Line Item " + i.ToString(), "OK", (i * 125).ToString() + ".00"])
+		i += 1
+	}
+	match doc.AddTable(PageSize.A4(), TableSpec{
+		headers: ["Description", "Status", "Amount"]
+		rows: rows
+		colWidths: [280.0, 100.0, 143.276]
+		colAligns: [.Left, .Center, .Right]
+		headerText: "Invoice Statement"
+		footerText: "Confidential Business Report"
+		showPageNumbers: true
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("AddTable editorial preset failed: " + e.ToString())
+	}
+	t.Assert(doc.PageCount() >= 2, "expected multi-page table for Page X / Y footer")
+	let pdf = T_MustRender(t, doc)
+	let v = T_MustValidate(t, pdf, "EditorialTablePreset")
+	// Header fill #F1F5F9, zebra fill #F8FAFC, dark text #0F172A, thin #E2E8F0 divider.
+	t.Assert(V_AnyStreamContains(v, "0.945 0.961 0.976 rg"), "header #F1F5F9 fill emitted")
+	t.Assert(V_AnyStreamContains(v, "0.973 0.98 0.988 rg"), "zebra #F8FAFC fill emitted")
+	t.Assert(V_AnyStreamContains(v, "0.059 0.09 0.165 rg"), "dark #0F172A text emitted")
+	t.Assert(V_AnyStreamContains(v, "0.886 0.91 0.941 RG"), "border/divider #E2E8F0 emitted")
+	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Helvetica-Bold"), "bold header font for Helvetica")
+	t.Assert(V_AnyStreamContains(v, "(Invoice Statement) Tj"), "running header text emitted")
+	t.Assert(V_AnyStreamContains(v, "(Confidential Business Report) Tj"), "running footer text emitted")
+	let totalStr = doc.PageCount().ToString()
+	t.Assert(V_AnyStreamContains(v, "(Page 1 / " + totalStr + ") Tj"), "Page 1 / Y footer emitted")
+	t.Assert(V_AnyStreamContains(v, "(Page " + totalStr + " / " + totalStr + ") Tj"), "Page Y / Y footer emitted")
+
+	// Verify right-aligned numeric cell X coordinate is strictly right of center-aligned / left-aligned start.
+	// Third column starts at margin(36) + 280 + 100 = 416; width 143.276; right edge - pad = 554.276.
+	// "0.00" is ~19pt wide -> X > 500pt (whereas Left would be 421pt).
+	t.Assert(V_AnyStreamContains(v, "(0.00) Tj"), "numeric amount rendered")
+	t.Assert(!V_AnyStreamContains(v, "1 0 0 1 421 "), "numeric column must NOT be left-aligned at 421pt")
+
+	// Verify colAligns length mismatch rejected.
+	match doc.AddTable(PageSize.A4(), TableSpec{ headers: ["A", "B"]; rows: []; colAligns: [.Left] }) {
+		.Ok(_) => t.Fail("mismatched colAligns must fail")
+		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "mismatched colAligns")
+	}
+}

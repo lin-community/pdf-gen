@@ -1,0 +1,271 @@
+//! Minimal PDF 1.4 structural validator and synthetic CJK+ASCII TrueType font builder for tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+
+// --- Minimal PDF 1.4 validator ---
+
+struct ValidatedPdf {
+	objectCount: I64
+	streamCount: I64
+	flateStreamCount: I64
+	xrefOffset: I64
+	decompressedStreams: List[List[U8]]
+	objectHeaders: List[String]
+}
+
+fun V_StartsWithAt(data: List[U8], off: I64, pat: String) -> Bool {
+	let n = pat.Len()
+	if off < 0 || off + n > data.Len() { return false }
+	var i: I64 = 0
+	for i < n {
+		if data[off + i] != pat.ByteAt(i) { return false }
+		i += 1
+	}
+	true
+}
+
+fun V_FindBytes(data: List[U8], start: I64, pat: String) -> I64 {
+	let n = pat.Len()
+	if n == 0 { return start }
+	let limit = data.Len() - n
+	var i = start
+	for i <= limit {
+		if V_StartsWithAt(data, i, pat) { return i }
+		i += 1
+	}
+	-1
+}
+
+fun V_FindLastBytes(data: List[U8], pat: String) -> I64 {
+	let n = pat.Len()
+	if n == 0 || n > data.Len() { return -1 }
+	var i = data.Len() - n
+	for i >= 0 {
+		if V_StartsWithAt(data, i, pat) { return i }
+		i -= 1
+	}
+	-1
+}
+
+fun V_SliceToString(data: List[U8], start: I64, endExcl: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = start
+	for i < endExcl {
+		sb.AppendByte(data[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun V_ParseDecimal(s: String) -> I64 {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n && (s.ByteAt(i) == b' ' || s.ByteAt(i) == b'\n' || s.ByteAt(i) == b'\r' || s.ByteAt(i) == b'\t') {
+		i += 1
+	}
+	var end = n
+	for end > i && (s.ByteAt(end - 1) == b' ' || s.ByteAt(end - 1) == b'\n' || s.ByteAt(end - 1) == b'\r' || s.ByteAt(end - 1) == b'\t') {
+		end -= 1
+	}
+	if i >= end { return -1 }
+	var acc: I64 = 0
+	for i < end {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return -1 }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	acc
+}
+
+fun V_ParseDictInt(header: String, key: String) -> I64 {
+	let kLen = key.Len()
+	var i: I64 = 0
+	for i + kLen <= header.Len() {
+		var matched = true
+		var j: I64 = 0
+		for j < kLen {
+			if header.ByteAt(i + j) != key.ByteAt(j) {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			var p = i + kLen
+			for p < header.Len() && header.ByteAt(p) == b' ' {
+				p += 1
+			}
+			var end = p
+			for end < header.Len() && header.ByteAt(end) >= b'0' && header.ByteAt(end) <= b'9' {
+				end += 1
+			}
+			if end > p { return V_ParseDecimal(String.FromBytes(header.Bytes()[p..end])) }
+		}
+		i += 1
+	}
+	-1
+}
+
+fun V_StrContains(hay: String, needle: String) -> Bool {
+	let nLen = needle.Len()
+	if nLen == 0 { return true }
+	if nLen > hay.Len() { return false }
+	let limit = hay.Len() - nLen
+	var i: I64 = 0
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < nLen {
+			if hay.ByteAt(i + j) != needle.ByteAt(j) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates `%PDF-1.4`, `startxref`, `%%EOF`, every 20-byte `xref` entry hitting exact `N 0 obj\n`,
+/// paired `stream`/`endstream`, `/Length` accuracy, and zlib decompression of all `/FlateDecode` streams.
+fun V_ValidatePdf(pdf: List[U8], maxStreamBytes: I64) -> ValidatedPdf ! String {
+	if !V_StartsWithAt(pdf, 0, "%PDF-1.4\n") {
+		return .Err("missing %PDF-1.4 header")
+	}
+	let eofPos = V_FindLastBytes(pdf, "%%EOF")
+	if eofPos < 0 { return .Err("missing %%EOF trailer") }
+	let startXrefPos = V_FindLastBytes(pdf, "startxref\n")
+	if startXrefPos < 0 || startXrefPos >= eofPos {
+		return .Err("missing startxref before %%EOF")
+	}
+	let xrefNumStr = V_SliceToString(pdf, startXrefPos + 10, eofPos)
+	let xrefOffset = V_ParseDecimal(xrefNumStr)
+	if xrefOffset <= 0 || xrefOffset >= startXrefPos {
+		return .Err("invalid startxref offset: " + xrefNumStr)
+	}
+	if !V_StartsWithAt(pdf, xrefOffset, "xref\n0 ") {
+		return .Err("startxref does not point to xref table")
+	}
+	let lineEnd = V_FindBytes(pdf, xrefOffset + 7, "\n")
+	if lineEnd < 0 { return .Err("malformed xref header line") }
+	let totalEntries = V_ParseDecimal(V_SliceToString(pdf, xrefOffset + 7, lineEnd))
+	if totalEntries < 2 { return .Err("expected at least 2 xref entries") }
+	var cursor = lineEnd + 1
+	// Entry 0 must be free head.
+	if cursor + 20 > pdf.Len() { return .Err("truncated xref entry 0") }
+	let e0 = V_SliceToString(pdf, cursor, cursor + 20)
+	if e0 != "0000000000 65535 f \n" { return .Err("bad xref entry 0: " + e0) }
+	cursor += 20
+
+	var objCount: I64 = 0
+	var streamCount: I64 = 0
+	var flateCount: I64 = 0
+	let decompressed: List[List[U8]] = []
+	let headers: List[String] = []
+
+	var n: I64 = 1
+	for n < totalEntries {
+		if cursor + 20 > pdf.Len() {
+			return .Err("truncated xref entry " + n.ToString())
+		}
+		let entry = V_SliceToString(pdf, cursor, cursor + 20)
+		cursor += 20
+		if entry.ByteAt(10) != b' ' || entry.ByteAt(16) != b' ' || entry.ByteAt(18) != b' ' || entry.ByteAt(19) != b'\n' {
+			return .Err("bad xref entry formatting for object " + n.ToString())
+		}
+		if entry.ByteAt(17) != b'n' {
+			return .Err("expected in-use xref entry for object " + n.ToString())
+		}
+		let offStr = String.FromBytes(entry.Bytes()[0..10])
+		let off = V_ParseDecimal(offStr)
+		let expectedObjHdr = n.ToString() + " 0 obj\n"
+		if !V_StartsWithAt(pdf, off, expectedObjHdr) {
+			return .Err("xref offset " + offStr + " does not hit '" + expectedObjHdr + "'")
+		}
+		let bodyStart = off + expectedObjHdr.Len()
+		let endObjPos = V_FindBytes(pdf, bodyStart, "\nendobj\n")
+		if endObjPos < 0 { return .Err("missing endobj for object " + n.ToString()) }
+		// Check if object has a stream.
+		let dictEnd = V_FindBytes(pdf, bodyStart, "\nstream\n")
+		if dictEnd >= 0 && dictEnd < endObjPos {
+			let header = V_SliceToString(pdf, bodyStart, dictEnd)
+			headers.Push(header)
+			let sStart = dictEnd + 8
+			let declaredLen = V_ParseDictInt(header, "/Length")
+			if declaredLen < 0 {
+				return .Err("stream missing /Length in object " + n.ToString())
+			}
+			let sEnd = sStart + declaredLen
+			if !V_StartsWithAt(pdf, sEnd, "\nendstream\nendobj\n") {
+				return .Err("stream /Length mismatch or missing endstream in object " + n.ToString())
+			}
+			streamCount += 1
+			let rawStream = List[U8].WithCapacity(declaredLen)
+			var si = sStart
+			for si < sEnd {
+				rawStream.Push(pdf[si])
+				si += 1
+			}
+			if V_StrContains(header, "/FlateDecode") {
+				flateCount += 1
+				match gzip.ZlibDecompressWithLimit(rawStream, maxStreamBytes) {
+					.Ok(plain) => decompressed.Push(plain)
+					.Err(e) => return .Err("zlib decompress failed on object " + n.ToString() + ": " + e)
+				}
+			} else {
+				decompressed.Push(rawStream)
+			}
+		} else {
+			let header = V_SliceToString(pdf, bodyStart, endObjPos)
+			headers.Push(header)
+		}
+		objCount += 1
+		n += 1
+	}
+
+	if !V_StartsWithAt(pdf, cursor, "trailer\n") {
+		return .Err("missing trailer immediately after xref entries")
+	}
+	.Ok(ValidatedPdf{
+		objectCount: objCount
+		streamCount: streamCount
+		flateStreamCount: flateCount
+		xrefOffset: xrefOffset
+		decompressedStreams: decompressed
+		objectHeaders: headers
+	})
+}
+
+fun V_AnyHeaderContains(v: ValidatedPdf, needle: String) -> Bool {
+	var i: I64 = 0
+	for i < v.objectHeaders.Len() {
+		if V_StrContains(v.objectHeaders[i], needle) { return true }
+		i += 1
+	}
+	false
+}
+
+fun V_AnyStreamContains(v: ValidatedPdf, needle: String) -> Bool {
+	var i: I64 = 0
+	for i < v.decompressedStreams.Len() {
+		let s = V_SliceToString(v.decompressedStreams[i], 0, v.decompressedStreams[i].Len())
+		if V_StrContains(s, needle) { return true }
+		i += 1
+	}
+	false
+}
+
+fun V_BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}

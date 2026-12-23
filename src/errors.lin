@@ -1,0 +1,81 @@
+//! Structured error types and numeric validation helpers for `pdf-gen`.
+
+/// Classification of failures returned by PDF document generation operations.
+pub enum PdfErrorKind {
+	/// Invalid document, font, table, or limit configuration.
+	InvalidConfig
+	/// Non-finite (`NaN`/`Inf`), negative, or out-of-range coordinate, size, or color value.
+	InvalidCoord
+	/// Exceeded a configured `PdfLimits` budget (`maxPages`, `maxObjects`, `maxImageDim`, `maxFontBytes`).
+	LimitExceeded
+	/// Font registration, parsing, lookup, or WinAnsi encoding failure.
+	FontError
+	/// Filesystem I/O failure when writing a rendered PDF document.
+	Io
+}
+
+/// Structured error returned by all fallible `pdf-gen` operations.
+pub struct PdfError {
+	pub kind: PdfErrorKind
+	pub message: String
+}
+
+def PdfError {
+	/// Creates a new `PdfError` with `kind` and a diagnostic `message`.
+	pub fun New(kind: PdfErrorKind, message: String) -> PdfError {
+		PdfError{ kind: kind; message: message }
+	}
+
+	/// Returns the diagnostic message (or the kind name when empty).
+	pub fun ToString(self) -> String {
+		if self.message.Len() > 0 { return self.message }
+		match self.kind {
+			.InvalidConfig => "InvalidConfig"
+			.InvalidCoord => "InvalidCoord"
+			.LimitExceeded => "LimitExceeded"
+			.FontError => "FontError"
+			.Io => "Io"
+		}
+	}
+}
+
+/// Returns `true` when `v` is finite (neither `NaN` nor `±Inf`).
+fun IsFinite(v: F64) -> Bool {
+	let d = v - v
+	d == 0.0
+}
+
+/// Validates that `v` is finite and within `[-1e9, 1e9]`.
+fun CheckCoord(v: F64, label: String) -> Unit ! PdfError {
+	if !IsFinite(v) || v < -1.0e9 || v > 1.0e9 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: invalid coordinate for " + label))
+	}
+	.Ok(.())
+}
+
+/// Validates that `v` is finite, strictly positive, and within `(0, 1e6]`.
+fun CheckPositive(v: F64, label: String) -> Unit ! PdfError {
+	if !IsFinite(v) || v <= 0.0 || v > 1.0e6 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: " + label + " must be finite and positive"))
+	}
+	.Ok(.())
+}
+
+/// Validates that `v` is finite and non-negative, within `[0, 1e6]`.
+fun CheckNonNegative(v: F64, label: String) -> Unit ! PdfError {
+	if !IsFinite(v) || v < 0.0 || v > 1.0e6 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: " + label + " must be finite and non-negative"))
+	}
+	.Ok(.())
+}
+
+/// Validates that an RGB color has finite components in `[0.0, 1.0]`.
+fun CheckColor(c: PdfColor) -> Unit ! PdfError {
+	if !IsFinite(c.r) || !IsFinite(c.g) || !IsFinite(c.b) {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: color component must be finite"))
+	}
+	if c.r < 0.0 || c.r > 1.0 || c.g < 0.0 || c.g > 1.0 || c.b < 0.0 || c.b > 1.0 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: color component must be in 0.0..=1.0"))
+	}
+	.Ok(.())
+}

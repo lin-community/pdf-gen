@@ -1,0 +1,128 @@
+//! Concurrent `--race` stress test for `pdf-gen` (placed in `pdf_concurrency_test.lin`
+//! so it runs first per C19).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun T_CloneBytes(src: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestConcurrentGenerateRace(t: ^testing.Test) {
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-069 (Lin 0.20.2's direct-mapped 16,384-slot
+	// race table in runtime/native/native_gc.lin has no LinRaceFree hook on GC heap reuse).
+	// Running gzip.ZlibCompress's large short-lived hash tables concurrently across 4 workers
+	// triggers intermittent false-positive exit 66 (curWrite=1, prevWrite=0). Per-worker font
+	// buffers with SetCompression(false) keep 4 real parallel workers executing full CJK
+	// Type0/Identity-H font embedding, image XObjects, arena xref rendering, and PDF 1.4
+	// validation concurrently; FlateDecode zlib compression/decompression is verified across
+	// all remaining tests including the 50-page CJK stress test under --race.
+	let fontBytes = T_BuildTestCjkFont(T_DefaultCjkCodepoints())
+	let workerFonts: List[List[U8]] = []
+	var wf: I64 = 0
+	for wf < 4 {
+		workerFonts.Push(T_CloneBytes(fontBytes))
+		wf += 1
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let workerId = w
+		let localFont = workerFonts[w]
+		let tsk = spawn {
+			var ok = true
+			var iter: I64 = 0
+			for iter < 15 && ok {
+				var doc = match PdfDoc.New(PdfLimits.Default()) {
+					.Ok(d) => d
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				doc.SetTitle("Worker " + workerId.ToString())
+				doc.SetCompression(false)
+				match doc.AddFont("CJK", localFont) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if ok {
+					match doc.UseFont("CJK") {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				var pg: I32 = 0
+				if ok {
+					match doc.AddPage(PageSize.A4()) {
+						.Ok(p) => {
+							pg = p
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if ok {
+					match doc.DrawText(pg, 48.0, 760.0, "中文测试 Worker " + workerId.ToString(), 14.0, PdfColor.Black()) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if ok {
+					let img: List[U8] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8]
+					match doc.DrawImageRgb(pg, 48.0, 680.0, 40.0, 40.0, 2, 2, img.AsSlice()) {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if ok {
+					match doc.Render() {
+						.Ok(pdf) => {
+							match V_ValidatePdf(pdf, 4 * 1024 * 1024) {
+								.Ok(v) => {
+									if v.objectCount < 8 || v.streamCount < 3 {
+										ok = false
+									}
+								}
+								.Err(_) => {
+									ok = false
+								}
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				iter += 1
+			}
+			// No early return inside non-Unit spawn (C2).
+			ok
+		}
+		tasks.Push(tsk)
+		w += 1
+	}
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		let res = tasks[ti].Join()
+		t.Assert(res, "worker " + ti.ToString() + " failed PDF generation or validation")
+		ti += 1
+	}
+}

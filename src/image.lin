@@ -1,0 +1,101 @@
+//! RGB24 / RGBA8 Image XObject validation and PDF 1.4 serialization.
+
+import gzip
+
+/// Validates image dimensions, byte length (with overflow guard), and constructs a `PdfImageEntry`.
+fun BuildImageRgbEntry(resName: String, imgW: I64, imgH: I64, rgb24: Slice[U8], maxImageDim: I64) -> PdfImageEntry ! PdfError {
+	if imgW < 1 || imgH < 1 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: image dimensions must be >= 1"))
+	}
+	if imgW > maxImageDim || imgH > maxImageDim {
+		return .Err(PdfError.New(.LimitExceeded, "pdf-gen: image dimension exceeds maxImageDim"))
+	}
+	let expected = imgW * imgH * 3
+	if rgb24.Len() != expected {
+		return .Err(PdfError.New(.InvalidConfig, "pdf-gen: rgb24 byte length does not match width * height * 3"))
+	}
+	let rgb = List[U8].WithCapacity(expected)
+	AppendSlice(rgb, rgb24)
+	.Ok(PdfImageEntry{
+		resName: resName
+		width: imgW
+		height: imgH
+		rgb: rgb
+		alpha: []
+		hasAlpha: false
+	})
+}
+
+/// Validates RGBA8 dimensions and byte length, splitting channels into RGB24 and DeviceGray alpha.
+fun BuildImageRgbaEntry(resName: String, imgW: I64, imgH: I64, rgba32: Slice[U8], maxImageDim: I64) -> PdfImageEntry ! PdfError {
+	if imgW < 1 || imgH < 1 {
+		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: image dimensions must be >= 1"))
+	}
+	if imgW > maxImageDim || imgH > maxImageDim {
+		return .Err(PdfError.New(.LimitExceeded, "pdf-gen: image dimension exceeds maxImageDim"))
+	}
+	let pixels = imgW * imgH
+	let expected = pixels * 4
+	if rgba32.Len() != expected {
+		return .Err(PdfError.New(.InvalidConfig, "pdf-gen: rgba32 byte length does not match width * height * 4"))
+	}
+	let rgb = List[U8].WithCapacity(pixels * 3)
+	let alpha = List[U8].WithCapacity(pixels)
+	var i: I64 = 0
+	for i < expected {
+		rgb.Push(rgba32[i])
+		rgb.Push(rgba32[i + 1])
+		rgb.Push(rgba32[i + 2])
+		alpha.Push(rgba32[i + 3])
+		i += 4
+	}
+	.Ok(PdfImageEntry{
+		resName: resName
+		width: imgW
+		height: imgH
+		rgb: rgb
+		alpha: alpha
+		hasAlpha: true
+	})
+}
+
+/// Emits an Image XObject (plus optional `/SMask` DeviceGray alpha object) into the arena.
+fun EmitImageObject(entry: PdfImageEntry, objects: List[PdfObj], maxObjects: I64, compress: Bool) -> I32 ! PdfError {
+	var smaskId: I32 = 0
+	if entry.hasAlpha {
+		let aStream = if compress { gzip.ZlibCompress(entry.alpha) } else { entry.alpha }
+		let aHeader: List[U8] = []
+		AppendStr(aHeader, "<< /Type /XObject /Subtype /Image /Width ")
+		AppendStr(aHeader, entry.width.ToString())
+		AppendStr(aHeader, " /Height ")
+		AppendStr(aHeader, entry.height.ToString())
+		AppendStr(aHeader, " /ColorSpace /DeviceGray /BitsPerComponent 8")
+		if compress {
+			AppendStr(aHeader, " /Filter /FlateDecode")
+		}
+		AppendStr(aHeader, " /Length ")
+		AppendStr(aHeader, aStream.Len().ToString())
+		AppendStr(aHeader, " >>")
+		smaskId = try PushArenaObj(objects, maxObjects, PdfObj{ header: aHeader; stream: aStream; hasStream: true })
+	}
+
+	let rgbStream = if compress { gzip.ZlibCompress(entry.rgb) } else { entry.rgb }
+	let header: List[U8] = []
+	AppendStr(header, "<< /Type /XObject /Subtype /Image /Width ")
+	AppendStr(header, entry.width.ToString())
+	AppendStr(header, " /Height ")
+	AppendStr(header, entry.height.ToString())
+	AppendStr(header, " /ColorSpace /DeviceRGB /BitsPerComponent 8")
+	if entry.hasAlpha {
+		AppendStr(header, " /SMask ")
+		AppendStr(header, (smaskId as I64).ToString())
+		AppendStr(header, " 0 R")
+	}
+	if compress {
+		AppendStr(header, " /Filter /FlateDecode")
+	}
+	AppendStr(header, " /Length ")
+	AppendStr(header, rgbStream.Len().ToString())
+	AppendStr(header, " >>")
+	PushArenaObj(objects, maxObjects, PdfObj{ header: header; stream: rgbStream; hasStream: true })
+}

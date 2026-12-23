@@ -1,0 +1,60 @@
+//! Filesystem persistence for `PdfDoc` (isolated behind `BuildTarget.HAS_FS`).
+//!
+//! Writes atomically via a same-directory temp file, calls `Sync()`, explicitly `Close()`s
+//! the handle before `fs.Rename(tmp, path)` (Windows-safe per C13).
+//! Note (C17 / `#ISSUE-065`): on Linux with `Lin 0.20.2`, `File.Sync()` calls `fflush` only.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+
+def PdfDoc {
+	/// Renders the document and writes it to `path` via temp file + `Sync()` + `Close()` + `Rename()`.
+	pub fun WriteToFile(self, path: String) -> Unit ! PdfError {
+		if path.Len() == 0 {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: output path must not be empty"))
+		}
+		let bytes = try self.Render()
+		let tmpPath = path + ".tmp"
+		var f = match fs.File.Create(tmpPath) {
+			.Ok(v) => v
+			.Err(e) => return .Err(PdfError.New(.Io, "pdf-gen: failed to create temp file: " + e.ToString()))
+		}
+		var written: I64 = 0
+		let total = bytes.Len()
+		let slice = bytes.AsSlice()
+		for written < total {
+			match f.Write(slice[written..total]) {
+				.Ok(n) => {
+					if n == 0 {
+						f.Close()
+						_ = fs.Remove(tmpPath)
+						return .Err(PdfError.New(.Io, "pdf-gen: short write to temp file"))
+					}
+					written += n
+				}
+				.Err(e) => {
+					f.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(PdfError.New(.Io, "pdf-gen: failed writing temp file: " + e.ToString()))
+				}
+			}
+		}
+		match f.Sync() {
+			.Ok(_) => {}
+			.Err(e) => {
+				f.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(PdfError.New(.Io, "pdf-gen: failed syncing temp file: " + e.ToString()))
+			}
+		}
+		f.Close()
+		match fs.Rename(tmpPath, path) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				_ = fs.Remove(tmpPath)
+				.Err(PdfError.New(.Io, "pdf-gen: failed renaming temp file: " + e.ToString()))
+			}
+		}
+	}
+}

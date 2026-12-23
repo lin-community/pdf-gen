@@ -1,0 +1,339 @@
+//! Flat arena PDF 1.4 document builder and exact byte-offset `xref` serializer.
+
+import gzip
+
+/// Appends `obj` into the flat object arena, enforcing `maxObjects` prior to allocation.
+fun PushArenaObj(objects: List[PdfObj], maxObjects: I64, obj: PdfObj) -> I32 ! PdfError {
+	if objects.Len() >= maxObjects {
+		return .Err(PdfError.New(.LimitExceeded, "pdf-gen: object count exceeds maxObjects limit"))
+	}
+	objects.Push(obj)
+	.Ok(objects.Len() as I32)
+}
+
+/// Write-only PDF 1.4 document builder backed by a flat object arena.
+pub struct PdfDoc {
+	limits: PdfLimits
+	title: String
+	author: String
+	compress: Bool
+	activeFont: String
+	pages: List[PdfPageData]
+	embedFonts: List[EmbedFontEntry]
+	embedFontIndex: Map[String, I64]
+	images: List[PdfImageEntry]
+}
+
+def PdfDoc {
+	/// Creates a new empty PDF 1.4 document enforcing `limits`.
+	pub fun New(limits: PdfLimits) -> PdfDoc ! PdfError {
+		if limits.maxPages < 1 || limits.maxObjects < 4 || limits.maxImageDim < 1 || limits.maxFontBytes < 1 {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: limits must be positive (maxObjects >= 4)"))
+		}
+		.Ok(PdfDoc{
+			limits: limits
+			title: ""
+			author: ""
+			compress: true
+			activeFont: "Helvetica"
+			pages: []
+			embedFonts: []
+			embedFontIndex: Map.New()
+			images: []
+		})
+	}
+
+	/// Sets the document `/Title` metadata field.
+	pub fun SetTitle(var self, title: String) {
+		self.title = title
+	}
+
+	/// Sets the document `/Author` metadata field.
+	pub fun SetAuthor(var self, author: String) {
+		self.author = author
+	}
+
+	/// Enables or disables `FlateDecode` zlib stream compression (enabled by default).
+	pub fun SetCompression(var self, enabled: Bool) {
+		self.compress = enabled
+	}
+
+	/// Returns the current number of pages in the document.
+	pub fun PageCount(self) -> I64 {
+		self.pages.Len()
+	}
+
+	/// Registers a TrueType font for Type0/Identity-H/CIDFontType2 embedding under `name`.
+	///
+	/// If `name` collides with a Standard-14 name or an already registered font, returns `InvalidConfig`.
+	pub fun AddFont(var self, name: String, fontBytes: List[U8]) -> Unit ! PdfError {
+		if name.Len() == 0 {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: font name must not be empty"))
+		}
+		if IsStandardFont(name) {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: cannot override Standard-14 font name: " + name))
+		}
+		match self.embedFontIndex.Get(name) {
+			.Some(_) => return .Err(PdfError.New(.InvalidConfig, "pdf-gen: duplicate font name: " + name))
+			.None => {}
+		}
+		let idx = self.embedFonts.Len()
+		let resName = "F" + (idx + 1).ToString()
+		let entry = try CreateEmbedFont(name, resName, fontBytes, self.limits.maxFontBytes)
+		self.embedFonts.Push(entry)
+		self.embedFontIndex.Set(name, idx)
+		.Ok(.())
+	}
+
+	/// Sets the active font used by `DrawText` and by `AddTable` when `spec.fontName` is empty.
+	pub fun UseFont(var self, name: String) -> Unit ! PdfError {
+		if IsStandardFont(name) {
+			self.activeFont = name
+			return .Ok(.())
+		}
+		match self.embedFontIndex.Get(name) {
+			.Some(_) => {
+				self.activeFont = name
+				.Ok(.())
+			}
+			.None => .Err(PdfError.New(.FontError, "pdf-gen: unknown font: " + name))
+		}
+	}
+
+	/// Appends a new blank page of `size` and returns its 0-based page handle.
+	pub fun AddPage(var self, size: PageSize) -> I32 ! PdfError {
+		try CheckPositive(size.widthPt, "page.widthPt")
+		try CheckPositive(size.heightPt, "page.heightPt")
+		if self.pages.Len() >= self.limits.maxPages {
+			return .Err(PdfError.New(.LimitExceeded, "pdf-gen: page count exceeds maxPages limit"))
+		}
+		let idx = self.pages.Len()
+		self.pages.Push(PdfPageData{
+			widthPt: size.widthPt
+			heightPt: size.heightPt
+			content: []
+			usedStdFonts: []
+			usedEmbedFonts: []
+			usedImages: []
+		})
+		.Ok(idx as I32)
+	}
+
+	/// Serializes the entire document to valid PDF 1.4 bytes with exact 10-digit `xref` offsets.
+	pub fun Render(self) -> List[U8] ! PdfError {
+		let objects: List[PdfObj] = []
+
+		// Reserve slot 1 for Catalog and slot 2 for Pages (patched below).
+		let catalogId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: []; stream: []; hasStream: false })
+		let pagesId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: []; stream: []; hasStream: false })
+
+		// Info dictionary (slot 3).
+		let infoHeader: List[U8] = []
+		AppendStr(infoHeader, "<< /Producer ")
+		AppendEscapedPdfString(infoHeader, "pdf-gen")
+		if self.title.Len() > 0 {
+			AppendStr(infoHeader, " /Title ")
+			AppendPdfTextString(infoHeader, self.title)
+		}
+		if self.author.Len() > 0 {
+			AppendStr(infoHeader, " /Author ")
+			AppendPdfTextString(infoHeader, self.author)
+		}
+		AppendStr(infoHeader, " >>")
+		let infoId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: infoHeader; stream: []; hasStream: false })
+
+		// Standard-14 font objects (emitted lazily for fonts actually referenced).
+		let stdFontIds: Map[String, I32] = Map.New()
+
+		// Embedded TrueType font objects (emitted only for fonts actually referenced).
+		let embedFontIds = List[I32].WithCapacity(self.embedFonts.Len())
+		var efi: I64 = 0
+		for efi < self.embedFonts.Len() {
+			embedFontIds.Push(0)
+			efi += 1
+		}
+
+		// Image XObject objects.
+		let imageIds = List[I32].WithCapacity(self.images.Len())
+		var imi: I64 = 0
+		for imi < self.images.Len() {
+			let imgObjId = try EmitImageObject(self.images[imi], objects, self.limits.maxObjects, self.compress)
+			imageIds.Push(imgObjId)
+			imi += 1
+		}
+
+		// Emit page content streams and page dictionaries.
+		let pageIds = List[I32].WithCapacity(self.pages.Len())
+		var pi: I64 = 0
+		for pi < self.pages.Len() {
+			let pg = self.pages[pi]
+
+			// Ensure referenced Standard-14 fonts exist.
+			var sfi: I64 = 0
+			for sfi < pg.usedStdFonts.Len() {
+				let fname = pg.usedStdFonts[sfi]
+				match stdFontIds.Get(fname) {
+					.Some(_) => {}
+					.None => {
+						let fh: List[U8] = []
+						AppendStr(fh, "<< /Type /Font /Subtype /Type1 /BaseFont /")
+						AppendStr(fh, fname)
+						AppendStr(fh, " /Encoding /WinAnsiEncoding >>")
+						let fid = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: fh; stream: []; hasStream: false })
+						stdFontIds.Set(fname, fid)
+					}
+				}
+				sfi += 1
+			}
+
+			// Ensure referenced embedded TrueType fonts exist.
+			var ufi: I64 = 0
+			for ufi < pg.usedEmbedFonts.Len() {
+				let idx = pg.usedEmbedFonts[ufi]
+				if embedFontIds[idx] == 0 {
+					let fid = try EmitEmbedFontObjects(self.embedFonts[idx], objects, self.limits.maxObjects, self.compress)
+					embedFontIds[idx] = fid
+				}
+				ufi += 1
+			}
+
+			// Content stream object.
+			let cStream = if self.compress && pg.content.Len() > 0 { gzip.ZlibCompress(pg.content) } else { pg.content }
+			let cHeader: List[U8] = []
+			AppendStr(cHeader, "<< /Length ")
+			AppendStr(cHeader, cStream.Len().ToString())
+			if self.compress && pg.content.Len() > 0 {
+				AppendStr(cHeader, " /Filter /FlateDecode")
+			}
+			AppendStr(cHeader, " >>")
+			let contentId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: cHeader; stream: cStream; hasStream: true })
+
+			// Page dictionary with Resources.
+			let ph: List[U8] = []
+			AppendStr(ph, "<< /Type /Page /Parent ")
+			AppendStr(ph, (pagesId as I64).ToString())
+			AppendStr(ph, " 0 R /MediaBox [0 0 ")
+			AppendStr(ph, FmtPdfNum(pg.widthPt))
+			AppendStr(ph, " ")
+			AppendStr(ph, FmtPdfNum(pg.heightPt))
+			AppendStr(ph, "] /Contents ")
+			AppendStr(ph, (contentId as I64).ToString())
+			AppendStr(ph, " 0 R /Resources <<")
+			if pg.usedStdFonts.Len() > 0 || pg.usedEmbedFonts.Len() > 0 {
+				AppendStr(ph, " /Font <<")
+				var j: I64 = 0
+				for j < pg.usedStdFonts.Len() {
+					let fname = pg.usedStdFonts[j]
+					let rname = StdFontResName(fname)
+					let fid = stdFontIds.GetOr(fname, 0)
+					AppendStr(ph, " /")
+					AppendStr(ph, rname)
+					AppendStr(ph, " ")
+					AppendStr(ph, (fid as I64).ToString())
+					AppendStr(ph, " 0 R")
+					j += 1
+				}
+				j = 0
+				for j < pg.usedEmbedFonts.Len() {
+					let idx = pg.usedEmbedFonts[j]
+					AppendStr(ph, " /")
+					AppendStr(ph, self.embedFonts[idx].resName)
+					AppendStr(ph, " ")
+					AppendStr(ph, (embedFontIds[idx] as I64).ToString())
+					AppendStr(ph, " 0 R")
+					j += 1
+				}
+				AppendStr(ph, " >>")
+			}
+			if pg.usedImages.Len() > 0 {
+				AppendStr(ph, " /XObject <<")
+				var k: I64 = 0
+				for k < pg.usedImages.Len() {
+					let imIdx = pg.usedImages[k]
+					AppendStr(ph, " /")
+					AppendStr(ph, self.images[imIdx].resName)
+					AppendStr(ph, " ")
+					AppendStr(ph, (imageIds[imIdx] as I64).ToString())
+					AppendStr(ph, " 0 R")
+					k += 1
+				}
+				AppendStr(ph, " >>")
+			}
+			AppendStr(ph, " >> >>")
+			let pid = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: ph; stream: []; hasStream: false })
+			pageIds.Push(pid)
+			pi += 1
+		}
+
+		// Patch Catalog and Pages objects.
+		let catHeader: List[U8] = []
+		AppendStr(catHeader, "<< /Type /Catalog /Pages ")
+		AppendStr(catHeader, (pagesId as I64).ToString())
+		AppendStr(catHeader, " 0 R >>")
+		objects[(catalogId - 1) as I64] = PdfObj{ header: catHeader; stream: []; hasStream: false }
+
+		let pagesHeader: List[U8] = []
+		AppendStr(pagesHeader, "<< /Type /Pages /Kids [")
+		var ki: I64 = 0
+		for ki < pageIds.Len() {
+			if ki > 0 {
+				pagesHeader.Push(b' ')
+			}
+			AppendStr(pagesHeader, (pageIds[ki] as I64).ToString())
+			AppendStr(pagesHeader, " 0 R")
+			ki += 1
+		}
+		AppendStr(pagesHeader, "] /Count ")
+		AppendStr(pagesHeader, pageIds.Len().ToString())
+		AppendStr(pagesHeader, " >>")
+		objects[(pagesId - 1) as I64] = PdfObj{ header: pagesHeader; stream: []; hasStream: false }
+
+		// Serialize PDF 1.4 header, indirect objects, exact xref table, and trailer.
+		let out = List[U8].WithCapacity(1024 + objects.Len() * 128)
+		AppendStr(out, "%PDF-1.4\n%")
+		out.Push(0xE2u8)
+		out.Push(0xE3u8)
+		out.Push(0xCFu8)
+		out.Push(0xD3u8)
+		out.Push(b'\n')
+
+		let offsets = List[I64].WithCapacity(objects.Len())
+		var oi: I64 = 0
+		for oi < objects.Len() {
+			offsets.Push(out.Len())
+			let obj = objects[oi]
+			AppendStr(out, (oi + 1).ToString())
+			AppendStr(out, " 0 obj\n")
+			AppendBytes(out, obj.header)
+			out.Push(b'\n')
+			if obj.hasStream {
+				AppendStr(out, "stream\n")
+				AppendBytes(out, obj.stream)
+				AppendStr(out, "\nendstream\n")
+			}
+			AppendStr(out, "endobj\n")
+			oi += 1
+		}
+
+		let xrefOffset = out.Len()
+		AppendStr(out, "xref\n0 ")
+		AppendStr(out, (objects.Len() + 1).ToString())
+		AppendStr(out, "\n0000000000 65535 f \n")
+		var xi: I64 = 0
+		for xi < offsets.Len() {
+			AppendStr(out, FmtXrefOffset(offsets[xi]))
+			AppendStr(out, " 00000 n \n")
+			xi += 1
+		}
+		AppendStr(out, "trailer\n<< /Size ")
+		AppendStr(out, (objects.Len() + 1).ToString())
+		AppendStr(out, " /Root ")
+		AppendStr(out, (catalogId as I64).ToString())
+		AppendStr(out, " 0 R /Info ")
+		AppendStr(out, (infoId as I64).ToString())
+		AppendStr(out, " 0 R >>\nstartxref\n")
+		AppendStr(out, xrefOffset.ToString())
+		AppendStr(out, "\n%%EOF\n")
+		.Ok(out)
+	}
+}
