@@ -1,7 +1,7 @@
 [package]
 name = "pdf-gen"
-version = "0.1.0"
-lin = ">=0.20.2"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin write-only PDF 1.4 document generator with FlateDecode, Standard-14 and TrueType Type0/CIDFontType2 CJK font embedding, auto-paginated tables, vector primitives, and RGB/RGBA image XObjects."
 description_zh = "纯 Lin 实现的只写 PDF 1.4 文档生成器，支持 FlateDecode 压缩、Standard-14 与 TrueType Type0/CIDFontType2 中文字体嵌入、自动分页表格、基础矢量图形与 RGB/RGBA 图像 XObject。"
