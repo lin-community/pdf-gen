@@ -1,6 +1,6 @@
 [package]
 name = "pdf-gen"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin write-only PDF 1.4 document generator with FlateDecode, Standard-14 and TrueType Type0/CIDFontType2 CJK font embedding, auto-paginated tables, vector primitives, and RGB/RGBA image XObjects."
@@ -9,4 +9,4 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/font" = ">=0.1.2"
-"lin-community/gzip" = ">=0.2.4"
+"lin-community/gzip" = ">=0.3.0"

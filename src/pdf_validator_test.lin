@@ -215,7 +215,7 @@ fun V_ValidatePdf(pdf: List[U8], maxStreamBytes: I64) -> ValidatedPdf ! String {
 				flateCount += 1
 				match gzip.ZlibDecompressWithLimit(rawStream, maxStreamBytes) {
 					.Ok(plain) => decompressed.Push(plain)
-					.Err(e) => return .Err("zlib decompress failed on object " + n.ToString() + ": " + e)
+					.Err(e) => return .Err("zlib decompress failed on object " + n.ToString() + ": " + e.ToString())
 				}
 			} else {
 				decompressed.Push(rawStream)
