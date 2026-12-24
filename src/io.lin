@@ -2,7 +2,6 @@
 //!
 //! Writes atomically via a same-directory temp file, calls `Sync()`, explicitly `Close()`s
 //! the handle before `fs.Rename(tmp, path)` (Windows-safe per C13).
-//! Note (C17 / `#ISSUE-065`): on Linux with `Lin 0.20.2`, `File.Sync()` calls `fflush` only.
 
 @file:When(BuildTarget.HAS_FS)
 

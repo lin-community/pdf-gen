@@ -1,0 +1,53 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_FS`]
+Flat arena PDF 1.4 document builder and exact byte-offset `xref` serializer.
+- `pub struct PdfDoc { /* private fields */ }` — Write-only PDF 1.4 document builder backed by a flat object arena.
+- `pub fun PdfDoc.New(limits: PdfLimits) -> Result[PdfDoc,PdfError]` — Creates a new empty PDF 1.4 document enforcing `limits`.
+- `pub fun PdfDoc.SetTitle(var self, title: String)` — Sets the document `/Title` metadata field.
+- `pub fun PdfDoc.SetAuthor(var self, author: String)` — Sets the document `/Author` metadata field.
+- `pub fun PdfDoc.SetCompression(var self, enabled: Bool)` — Enables or disables `FlateDecode` zlib stream compression (enabled by default).
+- `pub fun PdfDoc.PageCount(self) -> I64` — Returns the current number of pages in the document.
+- `pub fun PdfDoc.AddFont(var self, name: String, fontBytes: List[U8]) -> Result[Unit,PdfError]` — Registers a TrueType font for Type0/Identity-H/CIDFontType2 embedding under `name`.
+- `pub fun PdfDoc.UseFont(var self, name: String) -> Result[Unit,PdfError]` — Sets the active font used by `DrawText` and by `AddTable` when `spec.fontName` is empty.
+- `pub fun PdfDoc.AddPage(var self, size: PageSize) -> Result[I32,PdfError]` — Appends a new blank page of `size` and returns its 0-based page handle.
+- `pub fun PdfDoc.Render(self) -> Result[List[U8],PdfError]` — Serializes the entire document to valid PDF 1.4 bytes with exact 10-digit `xref` offsets.
+- `pub enum PdfErrorKind { InvalidConfig InvalidCoord LimitExceeded FontError Io }` — Classification of failures returned by PDF document generation operations.
+- `pub struct PdfError { pub kind: PdfErrorKind pub message: String }` — Structured error returned by all fallible `pdf-gen` operations.
+- `pub fun PdfError.New(kind: PdfErrorKind, message: String) -> PdfError` — Creates a new `PdfError` with `kind` and a diagnostic `message`.
+- `pub fun PdfError.ToString(self) -> String` — Returns the diagnostic message (or the kind name when empty).
+- `pub fun PdfDoc.WriteToFile(self, path: String) -> Result[Unit,PdfError]` — Renders the document and writes it to `path` via temp file + `Sync()` + `Close()` + `Rename()`.
+- `pub fun PdfDoc.DrawText(var self, page: I32, x: F64, y: F64, text: String, size: F64, color: PdfColor) -> Result[Unit,PdfError]` — Draws `text` at `(x, y)` using the document's active font.
+- `pub fun PdfDoc.DrawTextWithFont(var self, page: I32, fontName: String, x: F64, y: F64, text: String, size: F64, color: PdfColor) -> Result[Unit,PdfError]` — Draws `text` at `(x, y)` using the specified Standard-14 or registered TrueType font.
+- `pub fun PdfDoc.DrawLine(var self, page: I32, x1: F64, y1: F64, x2: F64, y2: F64, width: F64, color: PdfColor) -> Result[Unit,PdfError]` — Draws a stroked line segment from `(x1, y1)` to `(x2, y2)`.
+- `pub fun PdfDoc.DrawRect(var self, page: I32, x: F64, y: F64, w: F64, h: F64, fill: Bool, stroke: Bool, strokeWidth: F64, fillColor: PdfColor, strokeColor: PdfColor) -> Result[Unit,PdfError]` — Draws an axis-aligned rectangle with optional fill and/or stroke.
+- `pub fun PdfDoc.DrawImageRgb(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgb24: Slice[U8]) -> Result[Unit,PdfError]` — Embeds an RGB24 image XObject and draws it scaled to `(wPt, hPt)` at bottom-left `(x, y)`.
+- `pub fun PdfDoc.DrawImageRgba(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgba32: Slice[U8]) -> Result[Unit,PdfError]` — Embeds an RGBA8 image XObject (with `/SMask` alpha plane) and draws it at `(x, y)`.
+- `pub fun PdfDoc.AddTable(var self, size: PageSize, spec: TableSpec) -> Result[Unit,PdfError]` — Lays out an automatically paginated table across one or more pages of `size`.
+- `pub struct PdfLimits { pub maxPages: I64 pub maxObjects: I64 pub maxImageDim: I64 pub maxFontBytes: I64 }` — Pre-allocation safety limits enforced across `PdfDoc` construction and rendering.
+- `pub fun PdfLimits.Default() -> PdfLimits` — Returns default safety limits suitable for server-side PDF generation.
+- `pub struct PageSize { pub widthPt: F64 pub heightPt: F64 }` — Page dimensions in PDF points (`1 pt = 1/72 inch`).
+- `pub fun PageSize.A4() -> PageSize` — ISO A4 portrait (`210mm x 297mm`, approximately `595.276 x 841.890 pt`).
+- `pub fun PageSize.Letter() -> PageSize` — US Letter portrait (`8.5in x 11in`, `612 x 792 pt`).
+- `pub fun PageSize.Custom(wPt: F64, hPt: F64) -> PageSize` — Custom page dimensions in PDF points (validated on `AddPage` / `AddTable`).
+- `pub struct PdfColor { pub r: F64 pub g: F64 pub b: F64 }` — DeviceRGB color with components in `[0.0, 1.0]`.
+- `pub fun PdfColor.Rgb(r: F64, g: F64, b: F64) -> PdfColor` — Creates a `PdfColor` from red, green, and blue components in `[0.0, 1.0]`.
+- `pub fun PdfColor.Black() -> PdfColor` — Pure black (`0, 0, 0`).
+- `pub fun PdfColor.White() -> PdfColor` — Pure white (`1, 1, 1`).
+- `pub fun PdfColor.Gray(v: F64) -> PdfColor` — Neutral gray (`v, v, v`).
+- `pub enum TableAlign { Left Center Right }` — Horizontal text alignment inside table columns.
+- `pub struct TableSpec { pub headers: List[String] pub rows: List[List[String]] pub colWidths: List[F64] pub colAligns: List[TableAlign] pub fontName: String pub fontSize: F64 pub headerFontSize: F64 pub marginPt: F64 pub rowPaddingPt: F64 pub lineHeightFactor: F64 pub borderColor: PdfColor pub headerBgColor: PdfColor pub headerTextColor: PdfColor pub zebraBgColor: PdfColor pub zebraEnabled: Bool pub textColor: PdfColor pub repeatHeader: Bool pub headerText: String pub footerText: String pub showPageNumbers: Bool }` — Configuration for `PdfDoc.AddTable` automatic paginated table layout.
+
