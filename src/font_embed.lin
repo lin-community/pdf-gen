@@ -23,20 +23,16 @@ struct EmbedFontEntry {
 }
 
 fun ReadU16Be(data: List[U8], off: I64) -> I64 {
-	data[off] as I64 << 8 | data[off + 1] as I64
+	((data[off] as I64) << 8) | (data[off + 1] as I64)
 }
 
 fun ReadI16Be(data: List[U8], off: I64) -> I64 {
 	let u = ReadU16Be(data, off)
-	if u >= 32768 {
-		u - 65536
-	} else {
-		u
-	}
+	if u >= 32768 { u - 65536 } else { u }
 }
 
 fun ReadU32Be(data: List[U8], off: I64) -> I64 {
-	data[off] as I64 << 24 | data[off + 1] as I64 << 16 | data[off + 2] as I64 << 8 | data[off + 3] as I64
+	((data[off] as I64) << 24) | ((data[off + 1] as I64) << 16) | ((data[off + 2] as I64) << 8) | (data[off + 3] as I64)
 }
 
 struct HeadBBox {
@@ -60,7 +56,9 @@ fun ReadHeadBBox(data: List[U8], asc: I64, desc: I64, upm: I64) -> HeadBBox {
 	var i: I64 = 0
 	for i < numTables {
 		let recOff = 12 + i * 16
-		if recOff + 16 > data.Len() { break }
+		if recOff + 16 > data.Len() {
+			break
+		}
 		if data[recOff] == b'h' && data[recOff + 1] == b'e' && data[recOff + 2] == b'a' && data[recOff + 3] == b'd' {
 			let off = ReadU32Be(data, recOff + 8)
 			let length = ReadU32Be(data, recOff + 12)
@@ -90,7 +88,9 @@ fun ReadHeadBBox(data: List[U8], asc: I64, desc: I64, upm: I64) -> HeadBBox {
 
 /// Scales font design units to PDF 1000-unit glyph space.
 fun ScaleFontUnit(val: I64, unitsPerEm: I64) -> I64 {
-	if unitsPerEm <= 0 { return val }
+	if unitsPerEm <= 0 {
+		return val
+	}
 	val * 1000 / unitsPerEm
 }
 
@@ -109,7 +109,11 @@ fun CreateEmbedFont(name: String, resName: String, rawBytes: List[U8], maxFontBy
 	if parsed.UnitsPerEm() <= 0 {
 		return .Err(PdfError.New(.FontError, "pdf-gen: font has invalid unitsPerEm"))
 	}
-	let rawPs = parsed.FamilyName() + (if parsed.StyleName().Len() > 0 { "-" + parsed.StyleName() } else { "" })
+	let rawPs = parsed.FamilyName() + (if parsed.StyleName().Len() > 0 {
+		"-" + parsed.StyleName()
+	} else {
+		""
+	})
 	let psName = SanitizePdfName(rawPs, SanitizePdfName(name, "EmbeddedTTF"))
 	let bbox = ReadHeadBBox(rawBytes, parsed.Ascent(), parsed.Descent(), parsed.UnitsPerEm())
 	.Ok(EmbedFontEntry{
@@ -158,7 +162,9 @@ fun EncodeEmbedTextHex(entry: EmbedFontEntry, text: String) -> List[U8] ! PdfErr
 /// Measures text width in PDF points using exact `hmtx` glyph advances.
 fun MeasureEmbedText(entry: EmbedFontEntry, text: String, sizePt: F64) -> F64 {
 	let upm = entry.parsed.UnitsPerEm() as F64
-	if upm <= 0.0 { return 0.0 }
+	if upm <= 0.0 {
+		return 0.0
+	}
 	var totalUnits: I64 = 0
 	var i: I64 = 0
 	let n = text.Len()
@@ -214,8 +220,8 @@ fun BuildToUnicodeCMap(sorted: List[UsedGlyph]) -> List[U8] {
 				AppendHexU16(out, g.codepoint)
 			} else {
 				let v = g.codepoint - 0x10000u32
-				let hi = 0xD800u32 | v >> 10
-				let lo = 0xDC00u32 | v & 0x3FFu32
+				let hi = 0xD800u32 | (v >> 10)
+				let lo = 0xDC00u32 | (v & 0x3FFu32)
 				AppendHexU16(out, hi)
 				AppendHexU16(out, lo)
 			}
@@ -274,7 +280,12 @@ fun BuildWidthArray(entry: EmbedFontEntry, sorted: List[UsedGlyph]) -> String {
 
 /// Materializes the 5 PDF objects (`FontFile2`, `FontDescriptor`, `CIDFontType2`, `ToUnicode`, `Type0`)
 /// into the arena and returns the `Type0` root object ID.
-fun EmitEmbedFontObjects(entry: EmbedFontEntry, objects: List[PdfObj], maxObjects: I64, compress: Bool) -> I32 ! PdfError {
+fun EmitEmbedFontObjects(
+	entry: EmbedFontEntry,
+	objects: List[PdfObj],
+	maxObjects: I64,
+	compress: Bool,
+) -> I32 ! PdfError {
 	let sorted = List[UsedGlyph].WithCapacity(entry.used.Len())
 	var ui: I64 = 0
 	for ui < entry.used.Len() {
@@ -285,7 +296,11 @@ fun EmitEmbedFontObjects(entry: EmbedFontEntry, objects: List[PdfObj], maxObject
 
 	// 1. FontFile2 stream
 	let rawLen = entry.rawBytes.Len()
-	let fontStream = if compress { gzip.ZlibCompress(entry.rawBytes) } else { entry.rawBytes }
+	let fontStream = if compress {
+		gzip.ZlibCompress(entry.rawBytes)
+	} else {
+		entry.rawBytes
+	}
 	let ffHeader: List[U8] = []
 	AppendStr(ffHeader, "<< /Length ")
 	AppendStr(ffHeader, fontStream.Len().ToString())
@@ -341,7 +356,11 @@ fun EmitEmbedFontObjects(entry: EmbedFontEntry, objects: List[PdfObj], maxObject
 
 	// 4. ToUnicode CMap stream
 	let cmapRaw = BuildToUnicodeCMap(sorted)
-	let cmapStream = if compress { gzip.ZlibCompress(cmapRaw) } else { cmapRaw }
+	let cmapStream = if compress {
+		gzip.ZlibCompress(cmapRaw)
+	} else {
+		cmapRaw
+	}
 	let tuHeader: List[U8] = []
 	AppendStr(tuHeader, "<< /Length ")
 	AppendStr(tuHeader, cmapStream.Len().ToString())

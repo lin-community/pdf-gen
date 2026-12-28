@@ -90,7 +90,18 @@ fun TestStandardFontsAndPrimitives(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("DrawLine: " + e.ToString())
 	}
-	match doc.DrawRect(p, 50.0, 560.0, 120.0, 60.0, true, true, 1.0, PdfColor.Rgb(0.9, 0.95, 1.0), PdfColor.Rgb(0.1, 0.3, 0.6)) {
+	match doc.DrawRect(
+		p,
+		50.0,
+		560.0,
+		120.0,
+		60.0,
+		true,
+		true,
+		1.0,
+		PdfColor.Rgb(0.9, 0.95, 1.0),
+		PdfColor.Rgb(0.1, 0.3, 0.6),
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("DrawRect both: " + e.ToString())
 	}
@@ -113,14 +124,14 @@ fun TestStandardFontsAndPrimitives(t: ^testing.Test) {
 
 	let v = T_MustValidate(t, pdf1, "StandardFontsAndPrimitives")
 	t.Assert(v.streamCount == 1 && v.flateStreamCount == 1, "expected 1 FlateDecode content stream")
-	t.Assert(V_AnyHeaderContains(v, "/Title (Report \\(Q4\\) \\\\ 2026)"), "escaped ASCII Title")
+	t.Assert(V_AnyHeaderContains(v, #"/Title (Report \(Q4\) \\ 2026)"#), "escaped ASCII Title")
 	t.Assert(V_AnyHeaderContains(v, "/Author <FEFF"), "UTF-16BE CJK Author")
 	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Helvetica"), "Helvetica font dict")
 	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Helvetica-Bold"), "Helvetica-Bold font dict")
 	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Times-Roman"), "Times-Roman font dict")
 	t.Assert(V_AnyHeaderContains(v, "/BaseFont /Courier"), "Courier font dict")
 	t.Assert(V_AnyHeaderContains(v, "/Count 1"), "Pages count 1")
-	t.Assert(V_AnyStreamContains(v, "(Hello PDF 1.4 \\(escaped\\) \\\\ ok!) Tj"), "escaped text operator")
+	t.Assert(V_AnyStreamContains(v, #"(Hello PDF 1.4 \(escaped\) \\ ok!) Tj"#), "escaped text operator")
 	t.Assert(V_AnyStreamContains(v, "re B Q"), "fill+stroke rect operator")
 }
 
@@ -148,7 +159,10 @@ fun TestCjkType0FontEmbeddingSpec(t: ^testing.Test) {
 	t.Assert(V_AnyHeaderContains(v, "/Subtype /CIDFontType2"), "must emit CIDFontType2")
 	t.Assert(V_AnyHeaderContains(v, "/CIDToGIDMap /Identity"), "must set CIDToGIDMap /Identity")
 	t.Assert(V_AnyHeaderContains(v, "/FontFile2 "), "must reference FontFile2")
-	t.Assert(V_AnyHeaderContains(v, "/Length1 " + fontBytes.Len().ToString()), "FontFile2 Length1 must equal raw font byte length")
+	t.Assert(
+		V_AnyHeaderContains(v, "/Length1 " + fontBytes.Len().ToString()),
+		"FontFile2 Length1 must equal raw font byte length",
+	)
 	t.Assert(V_AnyHeaderContains(v, "/W ["), "CIDFontType2 must emit /W widths")
 	t.Assert(V_AnyHeaderContains(v, "/ToUnicode "), "Type0 must reference ToUnicode CMap")
 	t.Assert(V_AnyStreamContains(v, "beginbfchar"), "ToUnicode must contain beginbfchar")
@@ -208,7 +222,10 @@ fun TestImagesRgbAndRgbaAndUncompressed(t: ^testing.Test) {
 	var doc = T_MustDoc(t, PdfLimits.Default())
 	let p = T_MustPage(t, var doc, PageSize.A4())
 	let rgb: List[U8] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8]
-	let rgba: List[U8] = [255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 64u8, 255u8, 255u8, 0u8, 0u8]
+	let rgba: List[U8] = [
+		255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 64u8, 255u8, 255u8, 0u8,
+		0u8,
+	]
 	match doc.DrawImageRgb(p, 40.0, 600.0, 64.0, 64.0, 2, 2, rgb.AsSlice()) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("DrawImageRgb: " + e.ToString())
@@ -422,12 +439,21 @@ fun TestStress50PageCjkTableAndImage(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("UseFont: " + e.ToString())
 	}
-	let headers: List[String] = ["编号ID", "名称Name", "数据Data", "数值Value", "合计Sum", "备注Note"]
+	let headers: List[String] = [
+		"编号ID", "名称Name", "数据Data", "数值Value", "合计Sum", "备注Note",
+	]
 	let rows = List[List[String]].WithCapacity(1500)
 	// Row height ~23pt on A4 (usable height 769pt => 1 header + ~30 body rows per page => ~50 pages).
 	var r: I64 = 0
 	for r < 1500 {
-		let row: List[String] = [r.ToString(), "测试-" + r.ToString(), "中文数据 " + (r % 100).ToString(), (r * 13).ToString(), (r * 13 + 7).ToString(), "备注OK"]
+		let row: List[String] = [
+			r.ToString(),
+			"测试-" + r.ToString(),
+			"中文数据 " + (r % 100).ToString(),
+			(r * 13).ToString(),
+			(r * 13 + 7).ToString(),
+			"备注OK",
+		]
 		rows.Push(row)
 		r += 1
 	}

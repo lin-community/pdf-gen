@@ -9,7 +9,7 @@ struct T_Tbl {
 
 fun T_PushU16(dst: List[U8], v: I64) {
 	let u = v & 0xFFFF
-	dst.Push((u >> 8 & 255) as U8)
+	dst.Push(((u >> 8) & 255) as U8)
 	dst.Push((u & 255) as U8)
 }
 
@@ -18,9 +18,9 @@ fun T_PushI16(dst: List[U8], v: I64) {
 }
 
 fun T_PushU32(dst: List[U8], v: I64) {
-	dst.Push((v >> 24 & 255) as U8)
-	dst.Push((v >> 16 & 255) as U8)
-	dst.Push((v >> 8 & 255) as U8)
+	dst.Push(((v >> 24) & 255) as U8)
+	dst.Push(((v >> 16) & 255) as U8)
+	dst.Push(((v >> 8) & 255) as U8)
 	dst.Push((v & 255) as U8)
 }
 
@@ -301,7 +301,16 @@ fun T_BuildTestCjkFont(extraCodepoints: List[I64]) -> List[U8] {
 	T_PushU16(nameTbl, styOff)
 	T_PushBytes(nameTbl, strData)
 
-	let tables: List[T_Tbl] = [T_Tbl{ tag: "cmap"; data: cmap }, T_Tbl{ tag: "glyf"; data: glyf }, T_Tbl{ tag: "head"; data: head }, T_Tbl{ tag: "hhea"; data: hhea }, T_Tbl{ tag: "hmtx"; data: hmtx }, T_Tbl{ tag: "loca"; data: loca }, T_Tbl{ tag: "maxp"; data: maxp }, T_Tbl{ tag: "name"; data: nameTbl }]
+	let tables: List[T_Tbl] = [
+		T_Tbl{ tag: "cmap"; data: cmap },
+		T_Tbl{ tag: "glyf"; data: glyf },
+		T_Tbl{ tag: "head"; data: head },
+		T_Tbl{ tag: "hhea"; data: hhea },
+		T_Tbl{ tag: "hmtx"; data: hmtx },
+		T_Tbl{ tag: "loca"; data: loca },
+		T_Tbl{ tag: "maxp"; data: maxp },
+		T_Tbl{ tag: "name"; data: nameTbl },
+	]
 
 	let out: List[U8] = []
 	T_PushU32(out, 0x00010000)
@@ -334,7 +343,11 @@ fun T_BuildTestCjkFont(extraCodepoints: List[I64]) -> List[U8] {
 
 /// Default compact CJK codepoints used by unit, stress, and benchmark tests.
 fun T_DefaultCjkCodepoints() -> List[I64] {
-	[0x4E2D, 0x6587, 0x6D4B, 0x8BD5, 0x4F60, 0x597D, 0x4E16, 0x754C, 0x8868, 0x683C, 0x7B2C, 0x9875, 0x884C, 0x5217, 0x62A5, 0x544A, 0x7F16, 0x53F7, 0x540D, 0x79F0, 0x503C, 0x5907, 0x6CE8, 0x6570, 0x636E, 0x5408, 0x8BA1]
+	[
+		0x4E2D, 0x6587, 0x6D4B, 0x8BD5, 0x4F60, 0x597D, 0x4E16, 0x754C, 0x8868, 0x683C, 0x7B2C,
+		0x9875, 0x884C, 0x5217, 0x62A5, 0x544A, 0x7F16, 0x53F7, 0x540D, 0x79F0, 0x503C, 0x5907,
+		0x6CE8, 0x6570, 0x636E, 0x5408, 0x8BA1,
+	]
 	// 中文测试
 	// 你好世界
 	// 表格第页

@@ -2,7 +2,7 @@
 
 纯 Lin 实现的**只写** PDF 1.4 文档生成器，基于 [`font`](https://github.com/lin-community/font)（`>= 0.1.2`）与 [`gzip`](https://github.com/lin-community/gzip)（`>= 0.2.4`）。
 
-> **定位与边界：** 仅支持生成 PDF 1.4 文件；**不支持** PDF 解析、编辑、表单填写、加密签名或光栅化阅读。
+> **定位与边界：** 仅支持生成 PDF 1.4 文件；**不支持** PDF 解析、编辑、表单填写、加密签名或光栅化阅读。如需解析、检查与提取现有 PDF 内容，请使用 [`lin-community/pdf`](https://github.com/lin-community/pdf)。
 
 ## 特性
 

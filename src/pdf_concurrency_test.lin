@@ -84,7 +84,9 @@ fun TestConcurrentGenerateRace(t: ^testing.Test) {
 					}
 				}
 				if ok {
-					let img: List[U8] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8]
+					let img: List[U8] = [
+						255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8,
+					]
 					match doc.DrawImageRgb(pg, 48.0, 680.0, 40.0, 40.0, 2, 2, img.AsSlice()) {
 						.Ok(_) => {}
 						.Err(_) => {

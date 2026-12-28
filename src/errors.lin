@@ -28,7 +28,9 @@ def PdfError {
 
 	/// Returns the diagnostic message (or the kind name when empty).
 	pub fun ToString(self) -> String {
-		if self.message.Len() > 0 { return self.message }
+		if self.message.Len() > 0 {
+			return self.message
+		}
 		match self.kind {
 			.InvalidConfig => "InvalidConfig"
 			.InvalidCoord => "InvalidCoord"

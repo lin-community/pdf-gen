@@ -2,7 +2,7 @@
 
 Pure-Lin **write-only** PDF 1.4 document generator built on [`font`](https://github.com/lin-community/font) (`>= 0.1.2`) and [`gzip`](https://github.com/lin-community/gzip) (`>= 0.2.4`).
 
-> **Scope:** Generates PDF 1.4 files only. Does **not** parse, edit, fill forms, encrypt/sign, or rasterize existing PDFs.
+> **Scope:** Generates PDF 1.4 files only. Does **not** parse, edit, fill forms, encrypt/sign, or rasterize existing PDFs — for PDF parsing, inspection, and text/object extraction, use [`lin-community/pdf`](https://github.com/lin-community/pdf).
 
 ## Features
 

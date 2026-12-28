@@ -3,7 +3,13 @@
 import gzip
 
 /// Validates image dimensions, byte length (with overflow guard), and constructs a `PdfImageEntry`.
-fun BuildImageRgbEntry(resName: String, imgW: I64, imgH: I64, rgb24: Slice[U8], maxImageDim: I64) -> PdfImageEntry ! PdfError {
+fun BuildImageRgbEntry(
+	resName: String,
+	imgW: I64,
+	imgH: I64,
+	rgb24: Slice[U8],
+	maxImageDim: I64,
+) -> PdfImageEntry ! PdfError {
 	if imgW < 1 || imgH < 1 {
 		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: image dimensions must be >= 1"))
 	}
@@ -27,7 +33,13 @@ fun BuildImageRgbEntry(resName: String, imgW: I64, imgH: I64, rgb24: Slice[U8], 
 }
 
 /// Validates RGBA8 dimensions and byte length, splitting channels into RGB24 and DeviceGray alpha.
-fun BuildImageRgbaEntry(resName: String, imgW: I64, imgH: I64, rgba32: Slice[U8], maxImageDim: I64) -> PdfImageEntry ! PdfError {
+fun BuildImageRgbaEntry(
+	resName: String,
+	imgW: I64,
+	imgH: I64,
+	rgba32: Slice[U8],
+	maxImageDim: I64,
+) -> PdfImageEntry ! PdfError {
 	if imgW < 1 || imgH < 1 {
 		return .Err(PdfError.New(.InvalidCoord, "pdf-gen: image dimensions must be >= 1"))
 	}
@@ -63,7 +75,11 @@ fun BuildImageRgbaEntry(resName: String, imgW: I64, imgH: I64, rgba32: Slice[U8]
 fun EmitImageObject(entry: PdfImageEntry, objects: List[PdfObj], maxObjects: I64, compress: Bool) -> I32 ! PdfError {
 	var smaskId: I32 = 0
 	if entry.hasAlpha {
-		let aStream = if compress { gzip.ZlibCompress(entry.alpha) } else { entry.alpha }
+		let aStream = if compress {
+			gzip.ZlibCompress(entry.alpha)
+		} else {
+			entry.alpha
+		}
 		let aHeader: List[U8] = []
 		AppendStr(aHeader, "<< /Type /XObject /Subtype /Image /Width ")
 		AppendStr(aHeader, entry.width.ToString())
@@ -79,7 +95,11 @@ fun EmitImageObject(entry: PdfImageEntry, objects: List[PdfObj], maxObjects: I64
 		smaskId = try PushArenaObj(objects, maxObjects, PdfObj{ header: aHeader; stream: aStream; hasStream: true })
 	}
 
-	let rgbStream = if compress { gzip.ZlibCompress(entry.rgb) } else { entry.rgb }
+	let rgbStream = if compress {
+		gzip.ZlibCompress(entry.rgb)
+	} else {
+		entry.rgb
+	}
 	let header: List[U8] = []
 	AppendStr(header, "<< /Type /XObject /Subtype /Image /Width ")
 	AppendStr(header, entry.width.ToString())

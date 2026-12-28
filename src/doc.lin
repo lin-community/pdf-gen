@@ -124,7 +124,11 @@ def PdfDoc {
 		let objects: List[PdfObj] = []
 
 		// Reserve slot 1 for Catalog and slot 2 for Pages (patched below).
-		let catalogId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: []; stream: []; hasStream: false })
+		let catalogId = try PushArenaObj(
+			objects,
+			self.limits.maxObjects,
+			PdfObj{ header: []; stream: []; hasStream: false },
+		)
 		let pagesId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: []; stream: []; hasStream: false })
 
 		// Info dictionary (slot 3).
@@ -140,7 +144,11 @@ def PdfDoc {
 			AppendPdfTextString(infoHeader, self.author)
 		}
 		AppendStr(infoHeader, " >>")
-		let infoId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: infoHeader; stream: []; hasStream: false })
+		let infoId = try PushArenaObj(
+			objects,
+			self.limits.maxObjects,
+			PdfObj{ header: infoHeader; stream: []; hasStream: false },
+		)
 
 		// Standard-14 font objects (emitted lazily for fonts actually referenced).
 		let stdFontIds: Map[String, I32] = Map.New()
@@ -179,7 +187,11 @@ def PdfDoc {
 						AppendStr(fh, "<< /Type /Font /Subtype /Type1 /BaseFont /")
 						AppendStr(fh, fname)
 						AppendStr(fh, " /Encoding /WinAnsiEncoding >>")
-						let fid = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: fh; stream: []; hasStream: false })
+						let fid = try PushArenaObj(
+							objects,
+							self.limits.maxObjects,
+							PdfObj{ header: fh; stream: []; hasStream: false },
+						)
 						stdFontIds.Set(fname, fid)
 					}
 				}
@@ -198,7 +210,11 @@ def PdfDoc {
 			}
 
 			// Content stream object.
-			let cStream = if self.compress && pg.content.Len() > 0 { gzip.ZlibCompress(pg.content) } else { pg.content }
+			let cStream = if self.compress && pg.content.Len() > 0 {
+				gzip.ZlibCompress(pg.content)
+			} else {
+				pg.content
+			}
 			let cHeader: List[U8] = []
 			AppendStr(cHeader, "<< /Length ")
 			AppendStr(cHeader, cStream.Len().ToString())
@@ -206,7 +222,11 @@ def PdfDoc {
 				AppendStr(cHeader, " /Filter /FlateDecode")
 			}
 			AppendStr(cHeader, " >>")
-			let contentId = try PushArenaObj(objects, self.limits.maxObjects, PdfObj{ header: cHeader; stream: cStream; hasStream: true })
+			let contentId = try PushArenaObj(
+				objects,
+				self.limits.maxObjects,
+				PdfObj{ header: cHeader; stream: cStream; hasStream: true },
+			)
 
 			// Page dictionary with Resources.
 			let ph: List[U8] = []

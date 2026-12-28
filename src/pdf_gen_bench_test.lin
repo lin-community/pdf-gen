@@ -9,7 +9,13 @@ fun B_MakeTableRows(count: I64) -> List[List[String]] {
 	let rows = List[List[String]].WithCapacity(count)
 	var i: I64 = 0
 	for i < count {
-		rows.Push([i.ToString(), "Item-" + (i % 50).ToString(), "Sample payload row " + i.ToString(), (i * 17).ToString(), "OK"])
+		rows.Push([
+			i.ToString(),
+			"Item-" + (i % 50).ToString(),
+			"Sample payload row " + i.ToString(),
+			(i * 17).ToString(),
+			"OK",
+		])
 		i += 1
 	}
 	rows
@@ -17,9 +23,14 @@ fun B_MakeTableRows(count: I64) -> List[List[String]] {
 
 @Bench
 fun BenchGen10PageText(b: ^testing.Bench) {
-	let lines: List[String] = ["PDF 1.4 generation benchmark line alpha 1234567890", "Pure-Lin arena writer with exact 10-digit xref offsets", "Standard-14 WinAnsi Helvetica font layout throughput", "Deterministic escaping for (parens) and \\backslash\\"]
+	let lines: List[String] = [
+		"PDF 1.4 generation benchmark line alpha 1234567890",
+		"Pure-Lin arena writer with exact 10-digit xref offsets",
+		"Standard-14 WinAnsi Helvetica font layout throughput",
+		#"Deterministic escaping for (parens) and \backslash\"#,
+	]
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		var doc = match PdfDoc.New(PdfLimits.Default()) {
 			.Ok(d) => d
 			.Err(e) => panic ("BenchGen10PageText: " + e.ToString())
@@ -46,7 +57,7 @@ fun BenchGen10PageText(b: ^testing.Bench) {
 			.Err(e) => panic ("BenchGen10PageText render: " + e.ToString())
 		}
 		*sink = *sink + pdf.Len()
-	})
+	}
 	b.Keep(*sink)
 	if *sink <= 0 {
 		panic "BenchGen10PageText sink not consumed"
@@ -58,7 +69,7 @@ fun BenchGen20PageTable(b: ^testing.Bench) {
 	let headers: List[String] = ["ID", "Name", "Description", "Amount", "Status"]
 	let rows = B_MakeTableRows(580)
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		var doc = match PdfDoc.New(PdfLimits.Default()) {
 			.Ok(d) => d
 			.Err(e) => panic ("BenchGen20PageTable: " + e.ToString())
@@ -81,7 +92,7 @@ fun BenchGen20PageTable(b: ^testing.Bench) {
 			.Err(e) => panic ("BenchGen20PageTable render: " + e.ToString())
 		}
 		*sink = *sink + pdf.Len() + doc.PageCount()
-	})
+	}
 	b.Keep(*sink)
 	if *sink <= 0 {
 		panic "BenchGen20PageTable sink not consumed"
@@ -100,10 +111,10 @@ fun BenchFlateStream64KB(b: ^testing.Bench) {
 	}
 	b.SetBytes(payload.Len())
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let z = gzip.ZlibCompress(payload)
 		*sink = *sink + z.Len()
-	})
+	}
 	b.Keep(*sink)
 	if *sink <= 0 {
 		panic "BenchFlateStream64KB sink not consumed"
@@ -128,7 +139,7 @@ fun BenchEmbedImage(b: ^testing.Bench) {
 	}
 	b.SetBytes(rgb.Len())
 	let sink = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		var doc = match PdfDoc.New(PdfLimits.Default()) {
 			.Ok(d) => d
 			.Err(e) => panic ("BenchEmbedImage: " + e.ToString())
@@ -146,7 +157,7 @@ fun BenchEmbedImage(b: ^testing.Bench) {
 			.Err(e) => panic ("BenchEmbedImage render: " + e.ToString())
 		}
 		*sink = *sink + pdf.Len()
-	})
+	}
 	b.Keep(*sink)
 	if *sink <= 0 {
 		panic "BenchEmbedImage sink not consumed"

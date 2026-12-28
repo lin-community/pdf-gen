@@ -11,7 +11,9 @@ fun CheckPageIndex(page: I32, pageCount: I64) -> I64 ! PdfError {
 fun EnsureStdFontRef(pg: PdfPageData, fontName: String) {
 	var i: I64 = 0
 	for i < pg.usedStdFonts.Len() {
-		if pg.usedStdFonts[i] == fontName { return }
+		if pg.usedStdFonts[i] == fontName {
+			return
+		}
 		i += 1
 	}
 	pg.usedStdFonts.Push(fontName)
@@ -20,7 +22,9 @@ fun EnsureStdFontRef(pg: PdfPageData, fontName: String) {
 fun EnsureEmbedFontRef(pg: PdfPageData, idx: I64) {
 	var i: I64 = 0
 	for i < pg.usedEmbedFonts.Len() {
-		if pg.usedEmbedFonts[i] == idx { return }
+		if pg.usedEmbedFonts[i] == idx {
+			return
+		}
 		i += 1
 	}
 	pg.usedEmbedFonts.Push(idx)
@@ -29,7 +33,9 @@ fun EnsureEmbedFontRef(pg: PdfPageData, idx: I64) {
 fun EnsureImageRef(pg: PdfPageData, idx: I64) {
 	var i: I64 = 0
 	for i < pg.usedImages.Len() {
-		if pg.usedImages[i] == idx { return }
+		if pg.usedImages[i] == idx {
+			return
+		}
 		i += 1
 	}
 	pg.usedImages.Push(idx)
@@ -41,16 +47,24 @@ fun EnsureImageRef(pg: PdfPageData, idx: I64) {
 /// — wait! `Render()` assigns `S1`, `S2`, ... Let's make `StdFontResName` canonical so content
 /// streams and page `/Resources /Font` always agree!
 fun StdFontResName(fontName: String) -> String {
-	if fontName == "Helvetica" { return "StdH" }
-	if fontName == "Helvetica-Bold" { return "StdHB" }
-	if fontName == "Times-Roman" { return "StdTR" }
+	if fontName == "Helvetica" {
+		return "StdH"
+	}
+	if fontName == "Helvetica-Bold" {
+		return "StdHB"
+	}
+	if fontName == "Times-Roman" {
+		return "StdTR"
+	}
 	"StdC"
 }
 
 /// Measures the advance width in points of a single Unicode codepoint.
 fun MeasureSingleCodepoint(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, cp: U32, fontSize: F64) -> F64 {
 	if isStd {
-		if fontName == "Courier" { return 0.6 * fontSize }
+		if fontName == "Courier" {
+			return 0.6 * fontSize
+		}
 		var w: I64 = 55
 		let b = cp as I64
 		if b >= 32 && b <= 126 {
@@ -64,7 +78,9 @@ fun MeasureSingleCodepoint(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx:
 	if embedIdx >= 0 {
 		let entry = doc.embedFonts[embedIdx]
 		let upm = entry.parsed.UnitsPerEm() as F64
-		if upm <= 0.0 { return 0.0 }
+		if upm <= 0.0 {
+			return 0.0
+		}
 		var gid = entry.parsed.GlyphId(cp)
 		if gid > 0xFFFFu32 {
 			gid = 0u32
@@ -97,7 +113,11 @@ fun WrapCellText(doc: PdfDoc, fontName: String, text: String, fontSize: F64, max
 		lines.Push("")
 		return lines
 	}
-	let effWidth = if maxWidthPt <= fontSize { fontSize } else { maxWidthPt }
+	let effWidth = if maxWidthPt <= fontSize {
+		fontSize
+	} else {
+		maxWidthPt
+	}
 	let isStd = IsStandardFont(fontName)
 	let embedIdx = match doc.embedFontIndex.Get(fontName) {
 		.Some(v) => v
@@ -157,7 +177,16 @@ def PdfDoc {
 	/// Draws `text` at `(x, y)` using the specified Standard-14 or registered TrueType font.
 	///
 	/// Non-ASCII text is strictly rejected when using a Standard-14 WinAnsi font.
-	pub fun DrawTextWithFont(var self, page: I32, fontName: String, x: F64, y: F64, text: String, size: F64, color: PdfColor) -> Unit ! PdfError {
+	pub fun DrawTextWithFont(
+		var self,
+		page: I32,
+		fontName: String,
+		x: F64,
+		y: F64,
+		text: String,
+		size: F64,
+		color: PdfColor,
+	) -> Unit ! PdfError {
 		let pIdx = try CheckPageIndex(page, self.pages.Len())
 		try CheckCoord(x, "x")
 		try CheckCoord(y, "y")
@@ -166,7 +195,10 @@ def PdfDoc {
 
 		if IsStandardFont(fontName) {
 			if !IsWinAnsiPrintable(text) {
-				return .Err(PdfError.New(.FontError, "pdf-gen: non-ASCII or control text requires an embedded TrueType font (Type0/Identity-H)"))
+				return .Err(PdfError.New(
+					.FontError,
+					"pdf-gen: non-ASCII or control text requires an embedded TrueType font (Type0/Identity-H)",
+				))
 			}
 			let pg = self.pages[pIdx]
 			EnsureStdFontRef(pg, fontName)
@@ -221,7 +253,16 @@ def PdfDoc {
 	}
 
 	/// Draws a stroked line segment from `(x1, y1)` to `(x2, y2)`.
-	pub fun DrawLine(var self, page: I32, x1: F64, y1: F64, x2: F64, y2: F64, width: F64, color: PdfColor) -> Unit ! PdfError {
+	pub fun DrawLine(
+		var self,
+		page: I32,
+		x1: F64,
+		y1: F64,
+		x2: F64,
+		y2: F64,
+		width: F64,
+		color: PdfColor,
+	) -> Unit ! PdfError {
 		let pIdx = try CheckPageIndex(page, self.pages.Len())
 		try CheckCoord(x1, "x1")
 		try CheckCoord(y1, "y1")
@@ -251,7 +292,19 @@ def PdfDoc {
 	}
 
 	/// Draws an axis-aligned rectangle with optional fill and/or stroke.
-	pub fun DrawRect(var self, page: I32, x: F64, y: F64, w: F64, h: F64, fill: Bool, stroke: Bool, strokeWidth: F64, fillColor: PdfColor, strokeColor: PdfColor) -> Unit ! PdfError {
+	pub fun DrawRect(
+		var self,
+		page: I32,
+		x: F64,
+		y: F64,
+		w: F64,
+		h: F64,
+		fill: Bool,
+		stroke: Bool,
+		strokeWidth: F64,
+		fillColor: PdfColor,
+		strokeColor: PdfColor,
+	) -> Unit ! PdfError {
 		let pIdx = try CheckPageIndex(page, self.pages.Len())
 		try CheckCoord(x, "x")
 		try CheckCoord(y, "y")
@@ -264,7 +317,9 @@ def PdfDoc {
 		if fill {
 			try CheckColor(fillColor)
 		}
-		if !fill && !stroke { return .Ok(.()) }
+		if !fill && !stroke {
+			return .Ok(.())
+		}
 		let out = self.pages[pIdx].content
 		AppendStr(out, "q ")
 		if fill {
@@ -305,7 +360,17 @@ def PdfDoc {
 	}
 
 	/// Embeds an RGB24 image XObject and draws it scaled to `(wPt, hPt)` at bottom-left `(x, y)`.
-	pub fun DrawImageRgb(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgb24: Slice[U8]) -> Unit ! PdfError {
+	pub fun DrawImageRgb(
+		var self,
+		page: I32,
+		x: F64,
+		y: F64,
+		wPt: F64,
+		hPt: F64,
+		imgW: I64,
+		imgH: I64,
+		rgb24: Slice[U8],
+	) -> Unit ! PdfError {
 		let pIdx = try CheckPageIndex(page, self.pages.Len())
 		try CheckCoord(x, "x")
 		try CheckCoord(y, "y")
@@ -333,7 +398,17 @@ def PdfDoc {
 	}
 
 	/// Embeds an RGBA8 image XObject (with `/SMask` alpha plane) and draws it at `(x, y)`.
-	pub fun DrawImageRgba(var self, page: I32, x: F64, y: F64, wPt: F64, hPt: F64, imgW: I64, imgH: I64, rgba32: Slice[U8]) -> Unit ! PdfError {
+	pub fun DrawImageRgba(
+		var self,
+		page: I32,
+		x: F64,
+		y: F64,
+		wPt: F64,
+		hPt: F64,
+		imgW: I64,
+		imgH: I64,
+		rgba32: Slice[U8],
+	) -> Unit ! PdfError {
 		let pIdx = try CheckPageIndex(page, self.pages.Len())
 		try CheckCoord(x, "x")
 		try CheckCoord(y, "y")
@@ -381,15 +456,27 @@ def PdfDoc {
 		}
 		let hasHeaderBand = spec.headerText.Len() > 0
 		let hasFooterBand = spec.footerText.Len() > 0 || spec.showPageNumbers
-		let headerBandPt = if hasHeaderBand { spec.headerFontSize * 1.45 + 10.0 } else { 0.0 }
-		let footerBandPt = if hasFooterBand { spec.fontSize * 1.45 + 10.0 } else { 0.0 }
+		let headerBandPt = if hasHeaderBand {
+			spec.headerFontSize * 1.45 + 10.0
+		} else {
+			0.0
+		}
+		let footerBandPt = if hasFooterBand {
+			spec.fontSize * 1.45 + 10.0
+		} else {
+			0.0
+		}
 		let contentW = size.widthPt - spec.marginPt * 2.0
 		let contentH = size.heightPt - spec.marginPt * 2.0 - headerBandPt - footerBandPt
 		if contentW <= 10.0 || contentH <= 10.0 {
 			return .Err(PdfError.New(.InvalidCoord, "pdf-gen: table margins leave insufficient drawable area"))
 		}
 
-		let fontName = if spec.fontName.Len() > 0 { spec.fontName } else { self.activeFont }
+		let fontName = if spec.fontName.Len() > 0 {
+			spec.fontName
+		} else {
+			self.activeFont
+		}
 		if !IsStandardFont(fontName) {
 			match self.embedFontIndex.Get(fontName) {
 				.Some(_) => {}
@@ -397,7 +484,11 @@ def PdfDoc {
 			}
 		}
 		// Use Helvetica-Bold automatically for crisp Standard-14 table headers when body is Helvetica.
-		let headerFontName = if fontName == "Helvetica" { "Helvetica-Bold" } else { fontName }
+		let headerFontName = if fontName == "Helvetica" {
+			"Helvetica-Bold"
+		} else {
+			fontName
+		}
 
 		// Resolve column widths (equal split when unspecified).
 		let widths = List[F64].WithCapacity(numCols)
@@ -462,7 +553,23 @@ def PdfDoc {
 		tablePages.Push(curPage)
 		var yTop = tableTopY
 
-		try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, headerLines, headerH, spec.headerFontSize, headerLineH, spec.rowPaddingPt, headerFontName, true, spec.headerBgColor, spec.borderColor, spec.headerTextColor)
+		try self.DrawTableRow(
+			curPage,
+			spec.marginPt,
+			yTop,
+			widths,
+			aligns,
+			headerLines,
+			headerH,
+			spec.headerFontSize,
+			headerLineH,
+			spec.rowPaddingPt,
+			headerFontName,
+			true,
+			spec.headerBgColor,
+			spec.borderColor,
+			spec.headerTextColor,
+		)
 		yTop -= headerH
 
 		var ri: I64 = 0
@@ -487,13 +594,49 @@ def PdfDoc {
 				tablePages.Push(curPage)
 				yTop = tableTopY
 				if spec.repeatHeader {
-					try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, headerLines, headerH, spec.headerFontSize, headerLineH, spec.rowPaddingPt, headerFontName, true, spec.headerBgColor, spec.borderColor, spec.headerTextColor)
+					try self.DrawTableRow(
+						curPage,
+						spec.marginPt,
+						yTop,
+						widths,
+						aligns,
+						headerLines,
+						headerH,
+						spec.headerFontSize,
+						headerLineH,
+						spec.rowPaddingPt,
+						headerFontName,
+						true,
+						spec.headerBgColor,
+						spec.borderColor,
+						spec.headerTextColor,
+					)
 					yTop -= headerH
 				}
 			}
 			let fillRow = spec.zebraEnabled && ri % 2 == 1
-			let rowBg = if fillRow { spec.zebraBgColor } else { PdfColor.White() }
-			try self.DrawTableRow(curPage, spec.marginPt, yTop, widths, aligns, cellLines, rowH, spec.fontSize, bodyLineH, spec.rowPaddingPt, fontName, fillRow, rowBg, spec.borderColor, spec.textColor)
+			let rowBg = if fillRow {
+				spec.zebraBgColor
+			} else {
+				PdfColor.White()
+			}
+			try self.DrawTableRow(
+				curPage,
+				spec.marginPt,
+				yTop,
+				widths,
+				aligns,
+				cellLines,
+				rowH,
+				spec.fontSize,
+				bodyLineH,
+				spec.rowPaddingPt,
+				fontName,
+				fillRow,
+				rowBg,
+				spec.borderColor,
+				spec.textColor,
+			)
 			yTop -= rowH
 			ri += 1
 		}
@@ -508,26 +651,61 @@ def PdfDoc {
 				.Some(v) => v
 				.None => -1
 			}
-			let footerFontSize = if spec.fontSize > 8.5 { spec.fontSize - 1.5 } else { spec.fontSize }
+			let footerFontSize = if spec.fontSize > 8.5 {
+				spec.fontSize - 1.5
+			} else {
+				spec.fontSize
+			}
 			var tpi: I64 = 0
 			for tpi < tablePages.Len() {
 				let pg = tablePages[tpi]
 				if hasHeaderBand {
 					let headerY = size.heightPt - spec.marginPt - spec.headerFontSize
 					let lineY = size.heightPt - spec.marginPt - headerBandPt + 4.0
-					try self.DrawTextWithFont(pg, headerFontName, spec.marginPt, headerY, spec.headerText, spec.headerFontSize, spec.headerTextColor)
+					try self.DrawTextWithFont(
+						pg,
+						headerFontName,
+						spec.marginPt,
+						headerY,
+						spec.headerText,
+						spec.headerFontSize,
+						spec.headerTextColor,
+					)
 					try self.DrawLine(pg, spec.marginPt, lineY, size.widthPt - spec.marginPt, lineY, 0.5, dividerColor)
 				}
 				if hasFooterBand {
 					let footerLineY = spec.marginPt + footerBandPt - 4.0
 					let footerY = spec.marginPt + 2.0
-					try self.DrawLine(pg, spec.marginPt, footerLineY, size.widthPt - spec.marginPt, footerLineY, 0.5, dividerColor)
+					try self.DrawLine(
+						pg,
+						spec.marginPt,
+						footerLineY,
+						size.widthPt - spec.marginPt,
+						footerLineY,
+						0.5,
+						dividerColor,
+					)
 					if spec.footerText.Len() > 0 {
-						try self.DrawTextWithFont(pg, fontName, spec.marginPt, footerY, spec.footerText, footerFontSize, mutedColor)
+						try self.DrawTextWithFont(
+							pg,
+							fontName,
+							spec.marginPt,
+							footerY,
+							spec.footerText,
+							footerFontSize,
+							mutedColor,
+						)
 					}
 					if spec.showPageNumbers {
 						let pageLabel = "Page " + (pg as I64 + 1).ToString() + " / " + totalPages.ToString()
-						let labelW = MeasureLineWidth(*self, isFooterStd, fontName, footerEmbedIdx, pageLabel, footerFontSize)
+						let labelW = MeasureLineWidth(
+							*self,
+							isFooterStd,
+							fontName,
+							footerEmbedIdx,
+							pageLabel,
+							footerFontSize,
+						)
 						let labelX = size.widthPt - spec.marginPt - labelW
 						try self.DrawTextWithFont(pg, fontName, labelX, footerY, pageLabel, footerFontSize, mutedColor)
 					}
@@ -538,7 +716,24 @@ def PdfDoc {
 		.Ok(.())
 	}
 
-	fun DrawTableRow(var self, page: I32, xStart: F64, yTop: F64, widths: List[F64], aligns: List[TableAlign], cellLines: List[List[String]], rowH: F64, fontSize: F64, lineH: F64, padPt: F64, fontName: String, fillBg: Bool, bgColor: PdfColor, borderColor: PdfColor, textColor: PdfColor) -> Unit ! PdfError {
+	fun DrawTableRow(
+		var self,
+		page: I32,
+		xStart: F64,
+		yTop: F64,
+		widths: List[F64],
+		aligns: List[TableAlign],
+		cellLines: List[List[String]],
+		rowH: F64,
+		fontSize: F64,
+		lineH: F64,
+		padPt: F64,
+		fontName: String,
+		fillBg: Bool,
+		bgColor: PdfColor,
+		borderColor: PdfColor,
+		textColor: PdfColor,
+	) -> Unit ! PdfError {
 		let yBottom = yTop - rowH
 		let isStd = IsStandardFont(fontName)
 		let embedIdx = match self.embedFontIndex.Get(fontName) {
