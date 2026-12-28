@@ -20,68 +20,80 @@ const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
 
 /// Appends every byte of ASCII/UTF-8 string `s` onto `dst`.
 fun AppendStr(dst: List[U8], s: String) {
-	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(s.ByteAt(i))
-		i += 1
+	if s.Len() > 0 {
+		dst.AppendSlice(s.Bytes())
 	}
 }
 
 /// Appends all bytes of `src` onto `dst`.
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(src[i])
-		i += 1
+	if src.Len() > 0 {
+		dst.AppendSlice(src.AsSlice())
 	}
 }
 
 /// Appends all bytes of slice `src` onto `dst`.
 fun AppendSlice(dst: List[U8], src: Slice[U8]) {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(src[i])
-		i += 1
+	if src.Len() > 0 {
+		dst.AppendSlice(src)
 	}
 }
 
-/// Formats a finite `F64` into PDF real syntax (no exponential notation, max 3 decimals).
-fun FmtPdfNum(v: F64) -> String {
+/// Appends a finite `F64` formatted in PDF real syntax (no scientific notation, max 3 decimals)
+/// directly onto `dst` with zero heap allocations.
+fun AppendPdfNum(dst: List[U8], v: F64) {
 	var x = v
 	var neg = false
 	if x < 0.0 {
 		neg = true
 		x = -x
 	}
-	// Round to thousandths.
 	let scaled = (x * 1000.0 + 0.5) as I64
 	if scaled == 0 {
-		return "0"
+		dst.Push(b'0')
+		return
 	}
-	let intPart = scaled / 1000
-	let fracPart = scaled % 1000
-	let sb = StringBuilder.New()
 	if neg {
-		sb.AppendByte(b'-')
+		dst.Push(b'-')
 	}
-	sb.Append(intPart.ToString())
+	var intPart = scaled / 1000
+	let fracPart = scaled % 1000
+	if intPart == 0 {
+		dst.Push(b'0')
+	} else {
+		var digits: Array[U8, 20] = Array.Zero()
+		var cnt: I64 = 0
+		for intPart > 0 && cnt < 20 {
+			digits[cnt] = (48 + intPart % 10) as U8
+			intPart = intPart / 10
+			cnt += 1
+		}
+		var i = cnt - 1
+		for i >= 0 {
+			dst.Push(digits[i])
+			i -= 1
+		}
+	}
 	if fracPart > 0 {
-		sb.AppendByte(b'.')
+		dst.Push(b'.')
 		let d1 = fracPart / 100
 		let d2 = fracPart / 10 % 10
 		let d3 = fracPart % 10
-		sb.AppendByte((48 + d1) as U8)
+		dst.Push((48 + d1) as U8)
 		if d2 != 0 || d3 != 0 {
-			sb.AppendByte((48 + d2) as U8)
+			dst.Push((48 + d2) as U8)
 			if d3 != 0 {
-				sb.AppendByte((48 + d3) as U8)
+				dst.Push((48 + d3) as U8)
 			}
 		}
 	}
-	sb.Build()
+}
+
+/// Formats a finite `F64` into PDF real syntax (no exponential notation, max 3 decimals).
+fun FmtPdfNum(v: F64) -> String {
+	let buf: List[U8] = List[U8].WithCapacity(16)
+	AppendPdfNum(buf, v)
+	String.FromBytes(buf.AsSlice())
 }
 
 /// Formats an `I64` as an exact 10-digit zero-padded decimal string for PDF `xref` offsets.

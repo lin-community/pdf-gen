@@ -119,9 +119,13 @@ fun WrapCellText(doc: PdfDoc, fontName: String, text: String, fontSize: F64, max
 		maxWidthPt
 	}
 	let isStd = IsStandardFont(fontName)
-	let embedIdx = match doc.embedFontIndex.Get(fontName) {
-		.Some(v) => v
-		.None => -1
+	let embedIdx = if isStd {
+		-1
+	} else {
+		match doc.embedFontIndex.Get(fontName) {
+			.Some(v) => v
+			.None => -1
+		}
 	}
 	let bytes = text.Bytes()
 	var lineStart: I64 = 0
@@ -206,17 +210,17 @@ def PdfDoc {
 			AppendStr(out, "BT /")
 			AppendStr(out, StdFontResName(fontName))
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(size))
+			AppendPdfNum(out, size)
 			AppendStr(out, " Tf ")
-			AppendStr(out, FmtPdfNum(color.r))
+			AppendPdfNum(out, color.r)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(color.g))
+			AppendPdfNum(out, color.g)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(color.b))
+			AppendPdfNum(out, color.b)
 			AppendStr(out, " rg 1 0 0 1 ")
-			AppendStr(out, FmtPdfNum(x))
+			AppendPdfNum(out, x)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(y))
+			AppendPdfNum(out, y)
 			AppendStr(out, " Tm ")
 			AppendEscapedPdfString(out, text)
 			AppendStr(out, " Tj ET\n")
@@ -235,17 +239,17 @@ def PdfDoc {
 		AppendStr(out, "BT /")
 		AppendStr(out, entry.resName)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(size))
+		AppendPdfNum(out, size)
 		AppendStr(out, " Tf ")
-		AppendStr(out, FmtPdfNum(color.r))
+		AppendPdfNum(out, color.r)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(color.g))
+		AppendPdfNum(out, color.g)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(color.b))
+		AppendPdfNum(out, color.b)
 		AppendStr(out, " rg 1 0 0 1 ")
-		AppendStr(out, FmtPdfNum(x))
+		AppendPdfNum(out, x)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y))
+		AppendPdfNum(out, y)
 		AppendStr(out, " Tm ")
 		AppendBytes(out, hex)
 		AppendStr(out, " Tj ET\n")
@@ -272,21 +276,21 @@ def PdfDoc {
 		try CheckColor(color)
 		let out = self.pages[pIdx].content
 		AppendStr(out, "q ")
-		AppendStr(out, FmtPdfNum(width))
+		AppendPdfNum(out, width)
 		AppendStr(out, " w ")
-		AppendStr(out, FmtPdfNum(color.r))
+		AppendPdfNum(out, color.r)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(color.g))
+		AppendPdfNum(out, color.g)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(color.b))
+		AppendPdfNum(out, color.b)
 		AppendStr(out, " RG ")
-		AppendStr(out, FmtPdfNum(x1))
+		AppendPdfNum(out, x1)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y1))
+		AppendPdfNum(out, y1)
 		AppendStr(out, " m ")
-		AppendStr(out, FmtPdfNum(x2))
+		AppendPdfNum(out, x2)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y2))
+		AppendPdfNum(out, y2)
 		AppendStr(out, " l S Q\n")
 		.Ok(.())
 	}
@@ -323,30 +327,30 @@ def PdfDoc {
 		let out = self.pages[pIdx].content
 		AppendStr(out, "q ")
 		if fill {
-			AppendStr(out, FmtPdfNum(fillColor.r))
+			AppendPdfNum(out, fillColor.r)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(fillColor.g))
+			AppendPdfNum(out, fillColor.g)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(fillColor.b))
+			AppendPdfNum(out, fillColor.b)
 			AppendStr(out, " rg ")
 		}
 		if stroke {
-			AppendStr(out, FmtPdfNum(strokeWidth))
+			AppendPdfNum(out, strokeWidth)
 			AppendStr(out, " w ")
-			AppendStr(out, FmtPdfNum(strokeColor.r))
+			AppendPdfNum(out, strokeColor.r)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(strokeColor.g))
+			AppendPdfNum(out, strokeColor.g)
 			AppendStr(out, " ")
-			AppendStr(out, FmtPdfNum(strokeColor.b))
+			AppendPdfNum(out, strokeColor.b)
 			AppendStr(out, " RG ")
 		}
-		AppendStr(out, FmtPdfNum(x))
+		AppendPdfNum(out, x)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y))
+		AppendPdfNum(out, y)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(w))
+		AppendPdfNum(out, w)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(h))
+		AppendPdfNum(out, h)
 		AppendStr(out, " re ")
 		if fill && stroke {
 			AppendStr(out, "B")
@@ -384,13 +388,13 @@ def PdfDoc {
 		EnsureImageRef(pg, imIdx)
 		let out = pg.content
 		AppendStr(out, "q ")
-		AppendStr(out, FmtPdfNum(wPt))
+		AppendPdfNum(out, wPt)
 		AppendStr(out, " 0 0 ")
-		AppendStr(out, FmtPdfNum(hPt))
+		AppendPdfNum(out, hPt)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(x))
+		AppendPdfNum(out, x)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y))
+		AppendPdfNum(out, y)
 		AppendStr(out, " cm /")
 		AppendStr(out, resName)
 		AppendStr(out, " Do Q\n")
@@ -422,13 +426,13 @@ def PdfDoc {
 		EnsureImageRef(pg, imIdx)
 		let out = pg.content
 		AppendStr(out, "q ")
-		AppendStr(out, FmtPdfNum(wPt))
+		AppendPdfNum(out, wPt)
 		AppendStr(out, " 0 0 ")
-		AppendStr(out, FmtPdfNum(hPt))
+		AppendPdfNum(out, hPt)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(x))
+		AppendPdfNum(out, x)
 		AppendStr(out, " ")
-		AppendStr(out, FmtPdfNum(y))
+		AppendPdfNum(out, y)
 		AppendStr(out, " cm /")
 		AppendStr(out, resName)
 		AppendStr(out, " Do Q\n")
@@ -736,9 +740,13 @@ def PdfDoc {
 	) -> Unit ! PdfError {
 		let yBottom = yTop - rowH
 		let isStd = IsStandardFont(fontName)
-		let embedIdx = match self.embedFontIndex.Get(fontName) {
-			.Some(v) => v
-			.None => -1
+		let embedIdx = if isStd {
+			-1
+		} else {
+			match self.embedFontIndex.Get(fontName) {
+				.Some(v) => v
+				.None => -1
+			}
 		}
 		var x = xStart
 		var ci: I64 = 0
