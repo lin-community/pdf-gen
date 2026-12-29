@@ -1,12 +1,14 @@
 # pdf-gen
 
-Pure-Lin **write-only** PDF 1.4 document generator built on [`font`](https://github.com/lin-community/font) (`>= 0.1.2`) and [`gzip`](https://github.com/lin-community/gzip) (`>= 0.2.4`).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin **write-only** PDF 1.4 document generator built on [`font`](https://github.com/lin-community/font) (`>= 0.1.2`) and [`gzip`](https://github.com/lin-community/gzip) (`>= 0.3.0`).
 
 > **Scope:** Generates PDF 1.4 files only. Does **not** parse, edit, fill forms, encrypt/sign, or rasterize existing PDFs — for PDF parsing, inspection, and text/object extraction, use [`lin-community/pdf`](https://github.com/lin-community/pdf).
 
 ## Features
 
-- **Flat object arena & exact `xref` serializer**: Deterministic 1-based object pool (`List[PdfObj]`) emitting exact 20-byte `xref` entries, `startxref`, and `trailer`.
+- **Flat object arena & exact `xref` serializer**: Deterministic 1-based object pool (`List[PdfObj]`) emitting exact 20-byte `xref` entries, `startxref`, and `trailer`, backed by zero-alloc `AppendPdfNum` and bulk `AppendSlice` stream serialization helpers.
 - **FlateDecode compression**: Content streams, embedded font streams, ToUnicode CMaps, and Image XObjects compressed via `gzip.ZlibCompress` (can be toggled with `SetCompression(false)`).
 - **Standard-14 WinAnsi fonts**: `Helvetica`, `Helvetica-Bold`, `Times-Roman`, and `Courier` with strict escaping and rejection of non-ASCII / control bytes (raw UTF-8 is **never** dumped into WinAnsi).
 - **TrueType CJK embedding (PDF 1.4 spec-compliant)**: Embeds TTF fonts as `/Subtype /Type0` + `/Encoding /Identity-H` + `/CIDFontType2` + `/FontDescriptor` (`/FontFile2` with `/Length1` and `FlateDecode`) + `/W` width array + `/ToUnicode` CMap (chunked into `<= 100` `beginbfchar` blocks) + 2-byte big-endian GID hex strings (`<004A...>`).
@@ -21,8 +23,10 @@ Add `pdf-gen` to `lin.toml`:
 
 ```toml
 [dependencies]
-pdf_gen = { pkg = "lin-community/pdf-gen", version = ">=0.1.0" }
+pdf_gen = { pkg = "lin-community/pdf-gen", version = "0.1.3" }
 ```
+
+Requires Lin `>=0.22.0`.
 
 ## Quick Start
 
@@ -91,7 +95,7 @@ All tests run completely offline using a compact synthetic TrueType font (ASCII 
 
 ## Performance Baselines
 
-Measured with [Lin](https://github.com/linlang-dev/lin) `0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`):
+Historical baseline measured with [Lin](https://github.com/linlang-dev/lin) `0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`), prior to the zero-alloc `AppendPdfNum` and bulk `AppendSlice` helpers:
 
 | Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -100,15 +104,15 @@ Measured with [Lin](https://github.com/linlang-dev/lin) `0.20.2` (`aarch64-macos
 | `BenchFlateStream64KB` | 2.6 ms | 30.4% | 2.9 ms | 24.2 MB/s | 631.8 KB | 42 |
 | `BenchEmbedImage` | 27.8 ms | 27.1% | 28.8 ms | 1.7 MB/s | 3.7 MB | 237 |
 
-*Note:* `BenchGen20PageTable` builds 580 rows × 5 columns (~20 pages) and is currently dominated by per-operator numeric formatting allocations (`FmtPdfNum`).
+*Note:* In the historical `0.20.2` baseline, `BenchGen20PageTable` builds 580 rows × 5 columns (~20 pages) and was dominated by per-operator numeric formatting allocations (`FmtPdfNum`), which have since been replaced with zero-alloc `AppendPdfNum` and bulk `AppendSlice` helpers.
 
 ## Known Limitations
 
 - **Write-only**: No PDF parsing, editing, form filling, encryption, digital signatures, or rendering/rasterization.
 - **No font subsetting**: Embedded TrueType CJK fonts include the full font stream (`FlateDecode`-compressed `/FontFile2`) rather than table-level glyph subsetting.
 - **No complex shaping**: Does not perform OpenType GSUB/GPOS shaping, BiDi reordering, kerning, or PDF/A conformance tagging.
-- **Linux `Sync()` behavior**: `WriteToFile` explicitly calls `std.fs.File.Sync()` before `Close()` and `Rename()`, keeping the package 100% pure Lin (zero FFI). On Linux with Lin `0.20.2`, `File.Sync()` calls `fflush` only (not `fsync`), so power-loss durability is not guaranteed on Linux until the stdlib fix lands.
-- **Concurrent `gzip` under `--race` (`Lin 0.20.2`)**: `Lin 0.20.2`'s direct-mapped 16,384-slot race table has no `LinRaceFree` hook on GC heap reuse (`LIN_ISSUES.md #ISSUE-069`), causing intermittent false-positive exit 66 when 4 workers run `gzip.ZlibCompress` concurrently. `TestConcurrentGenerateRace` therefore exercises 4 parallel workers with per-worker font buffers and `SetCompression(false)` (full CJK Type0/Identity-H, image XObjects, arena `xref`, and PDF 1.4 validation), while `FlateDecode` zlib round-trips are verified across all other tests including the 50-page CJK stress test under `--race`.
+- **Linux `Sync()` behavior**: `WriteToFile` explicitly calls `std.fs.File.Sync()` before `Close()` and `Rename()`, keeping the package 100% pure Lin (zero FFI). On Linux targets where `File.Sync()` calls `fflush` only (not `fsync`), power-loss durability is not guaranteed until the stdlib uses `fsync`.
+- **Concurrent `gzip` under `--race`**: On older Lin `0.20.2` runtimes, the direct-mapped 16,384-slot race table lacked a GC heap-reuse clear hook, causing intermittent false-positive exit 66 when 4 workers ran `gzip.ZlibCompress` concurrently. `TestConcurrentGenerateRace` therefore exercises 4 parallel workers with per-worker font buffers and `SetCompression(false)` (full CJK Type0/Identity-H, image XObjects, arena `xref`, and PDF 1.4 validation), while `FlateDecode` zlib round-trips are verified across all other tests including the 50-page CJK stress test under `--race`.
 
 ## License
 
