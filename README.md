@@ -8,11 +8,11 @@ Pure-Lin **write-only** PDF 1.4 document generator built on [`font`](https://git
 
 ## Features
 
-- **Flat object arena & exact `xref` serializer**: Deterministic 1-based object pool (`List[PdfObj]`) emitting exact 20-byte `xref` entries, `startxref`, and `trailer`, backed by zero-alloc `AppendPdfNum` and bulk `AppendSlice` stream serialization helpers.
+- **Flat object & header arena with exact `xref` serializer**: Deterministic 1-based object pool (`List[PdfObj]`) backed by a single flat `headerArena`, zero-alloc `AppendI64`/`AppendPdfNum`/`AppendXrefOffset`, bulk-slice `AppendEscapedPdfString`, and atomic-on-error `RenderInto(var out: List[U8])`.
 - **FlateDecode compression**: Content streams, embedded font streams, ToUnicode CMaps, and Image XObjects compressed via `gzip.ZlibCompress` (can be toggled with `SetCompression(false)`).
 - **Standard-14 WinAnsi fonts**: `Helvetica`, `Helvetica-Bold`, `Times-Roman`, and `Courier` with strict escaping and rejection of non-ASCII / control bytes (raw UTF-8 is **never** dumped into WinAnsi).
 - **TrueType CJK embedding (PDF 1.4 spec-compliant)**: Embeds TTF fonts as `/Subtype /Type0` + `/Encoding /Identity-H` + `/CIDFontType2` + `/FontDescriptor` (`/FontFile2` with `/Length1` and `FlateDecode`) + `/W` width array + `/ToUnicode` CMap (chunked into `<= 100` `beginbfchar` blocks) + 2-byte big-endian GID hex strings (`<004A...>`).
-- **Auto-paginated tables**: `AddTable(size, TableSpec)` wraps ASCII and CJK cells in a single $O(N)$ pass, repeats headers across page breaks, and ships with a modern business default preset (`#F1F5F9` bold header, subtle `#F8FAFC` zebra rows, `#E2E8F0` borders, `1.45×` line height, per-column `TableAlign`, optional running header divider and `Page X / Y` footer).
+- **Auto-paginated tables**: `AddTable(size, TableSpec)` wraps ASCII and CJK cells in a single $O(N)$ pass using zero-copy slices and flat reusable row buffers, emits batched PDF 1.4 row path (`q ... re B/S Q`) and text (`BT ... ET`) operators, repeats headers across page breaks, and ships with a modern business default preset (`#F1F5F9` bold header, subtle `#F8FAFC` zebra rows, `#E2E8F0` borders, `1.45×` line height, per-column `TableAlign`, optional running header divider and `Page X / Y` footer).
 - **Vector primitives & images**: `DrawLine`, `DrawRect` (fill/stroke/both), `DrawImageRgb` (`DeviceRGB`), and `DrawImageRgba` (`DeviceRGB` + `/SMask` `DeviceGray`).
 - **Pre-allocation safety limits**: `PdfLimits` enforces `maxPages`, `maxObjects`, `maxImageDim`, and `maxFontBytes` before allocation, returning structured `PdfError`.
 - **Portable core**: Filesystem persistence (`WriteToFile`) is isolated behind `@file:When(BuildTarget.HAS_FS)` using a same-directory temp file → `Sync()` → `Close()` → `Rename()`.
@@ -23,10 +23,10 @@ Add `pdf-gen` to `lin.toml`:
 
 ```toml
 [dependencies]
-pdf_gen = { pkg = "lin-community/pdf-gen", version = "0.1.3" }
+pdf_gen = { pkg = "lin-community/pdf-gen", version = "0.1.4" }
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.21.0`.
 
 ## Quick Start
 
@@ -79,6 +79,7 @@ try doc.WriteToFile("report.pdf")
 | `DrawImageRgb` / `DrawImageRgba` | Embed RGB24 or RGBA8 (with `/SMask`) Image XObjects |
 | `AddTable(size, spec)` | Auto-paginated table layout |
 | `Render() -> List[U8]` | Deterministic, idempotent PDF 1.4 serialization |
+| `RenderInto(var out: List[U8])` | Serialize into a caller-reusable buffer (atomic on error) |
 | `WriteToFile(path)` | Atomic-style write (`HAS_FS` only): temp file → `Sync()` → `Close()` → `Rename()` |
 
 ## Testing & Verification
@@ -88,23 +89,24 @@ lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench . --opt speed --samples 5 --time 200ms
 ```
 
 All tests run completely offline using a compact synthetic TrueType font (ASCII + CJK codepoints) generated in-memory — no external font downloads. The test suite includes a minimal PDF 1.4 validator checking `%PDF-1.4`, `startxref`/`%%EOF`, every 20-byte `xref` entry hitting exact `N 0 obj`, balanced `stream`/`endstream`, `/Length`, and zlib decompression of all `/FlateDecode` streams, plus a 50-page × 30-row × 6-column CJK+ASCII table stress test and a 4-worker `--race` test.
 
 ## Performance Baselines
 
-Historical baseline measured with [Lin](https://github.com/linlang-dev/lin) `0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`), prior to the zero-alloc `AppendPdfNum` and bulk `AppendSlice` helpers:
+Measured with [Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1` (`aarch64-macos`, `lin bench . --opt speed --samples 5 --time 200ms`):
 
-| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.3` Median | `0.1.4` Median | Speedup | `0.1.3` allocs/op | `0.1.4` allocs/op | `0.1.4` B/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchGen10PageText` | 24.7 ms | 43.9% | 22.1 ms | - | 1.2 MB | 3,396 |
-| `BenchGen20PageTable` | 433.4 ms | 7.8% | 444.4 ms | - | 15.4 MB | 198,297 |
-| `BenchFlateStream64KB` | 2.6 ms | 30.4% | 2.9 ms | 24.2 MB/s | 631.8 KB | 42 |
-| `BenchEmbedImage` | 27.8 ms | 27.1% | 28.8 ms | 1.7 MB/s | 3.7 MB | 237 |
+| `BenchGen10PageText` | 915.0 us | 776.6 us | 1.18× | 775 | 419 | 1.1 MB |
+| `BenchGen10PageTextInto` | - | 775.8 us | - | - | 417 | 1.1 MB |
+| `BenchGen20PageTable` | 15.2 ms | 8.5 ms | 1.79× | 12,609 | 1,130 | 9.6 MB |
+| `BenchFlateStream64KB` | 374.6 us | 373.7 us | 1.00× | 42 | 42 | 631.8 KB |
+| `BenchEmbedImage` | 3.0 ms | 2.9 ms | 1.03× | 163 | 98 | 3.7 MB |
 
-*Note:* In the historical `0.20.2` baseline, `BenchGen20PageTable` builds 580 rows × 5 columns (~20 pages) and was dominated by per-operator numeric formatting allocations (`FmtPdfNum`), which have since been replaced with zero-alloc `AppendPdfNum` and bulk `AppendSlice` helpers.
+*Note:* `0.1.4` replaces per-cell `List[String]` / `String.FromBytes` wrapping with zero-copy slices in flat reusable row buffers, batches per-row table fills/borders and `BT ... ET` text operators, consolidates all indirect object dictionary headers into a single flat `headerArena` with zero-alloc `AppendI64`/`AppendXrefOffset`, and streams Type0 hex GIDs directly into page content buffers. Most remaining time and allocations in multi-page benchmarks are inside `gzip.ZlibCompress` (`~42` allocs/page).
 
 ## Known Limitations
 

@@ -109,7 +109,8 @@ pub struct TableSpec {
 
 /// One indirect object stored inside the flat PDF object arena (`ObjId = index + 1`).
 struct PdfObj {
-	header: List[U8]
+	headerStart: I64
+	headerLen: I64
 	stream: List[U8]
 	hasStream: Bool
 }

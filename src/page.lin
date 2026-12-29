@@ -59,21 +59,35 @@ fun StdFontResName(fontName: String) -> String {
 	"StdC"
 }
 
-/// Measures the advance width in points of a single Unicode codepoint.
-fun MeasureSingleCodepoint(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, cp: U32, fontSize: F64) -> F64 {
+/// Measures the advance width in points of a UTF-8 string without allocating.
+fun MeasureLineWidth(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, text: String, fontSize: F64) -> F64 {
+	let n = text.Len()
+	if n == 0 {
+		return 0.0
+	}
 	if isStd {
 		if fontName == "Courier" {
-			return 0.6 * fontSize
+			return n as F64 * 0.6 * fontSize
 		}
-		var w: I64 = 55
-		let b = cp as I64
-		if b >= 32 && b <= 126 {
-			w = HELVETICA_WIDTHS[b - 32] as I64
+		let boldAdd: I64 = if fontName == "Helvetica-Bold" { 3 } else { 0 }
+		var totalUnits: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let b = text.ByteAt(i)
+			if b < 128u8 {
+				var w: I64 = 55
+				if b >= 32u8 && b <= 126u8 {
+					w = HELVETICA_WIDTHS[b as I64 - 32] as I64
+				}
+				totalUnits += w + boldAdd
+				i += 1
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				totalUnits += 55 + boldAdd
+				i = step.nextIdx
+			}
 		}
-		if fontName == "Helvetica-Bold" {
-			w = w + 3
-		}
-		return w as F64 / 100.0 * fontSize
+		return totalUnits as F64 / 100.0 * fontSize
 	}
 	if embedIdx >= 0 {
 		let entry = doc.embedFonts[embedIdx]
@@ -81,95 +95,229 @@ fun MeasureSingleCodepoint(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx:
 		if upm <= 0.0 {
 			return 0.0
 		}
-		var gid = entry.parsed.GlyphId(cp)
-		if gid > 0xFFFFu32 {
-			gid = 0u32
+		var totalUnits: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let b = text.ByteAt(i)
+			var cp: U32 = 0u32
+			if b < 128u8 {
+				cp = b as U32
+				i += 1
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				cp = step.cp
+				i = step.nextIdx
+			}
+			var gid = entry.parsed.GlyphId(cp)
+			if gid > 0xFFFFu32 {
+				gid = 0u32
+			}
+			match entry.parsed.GlyphMetricsOf(gid) {
+				.Ok(m) => {
+					totalUnits += m.advanceWidth
+				}
+				.Err(_) => {
+					totalUnits += upm as I64 / 2
+				}
+			}
 		}
-		match entry.parsed.GlyphMetricsOf(gid) {
-			.Ok(m) => return m.advanceWidth as F64 / upm * fontSize
-			.Err(_) => return 0.5 * fontSize
-		}
+		return totalUnits as F64 / upm * fontSize
 	}
-	0.55 * fontSize
-}
-
-/// Measures the advance width in points of a UTF-8 string without allocating.
-fun MeasureLineWidth(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, text: String, fontSize: F64) -> F64 {
-	var total: F64 = 0.0
+	var count: I64 = 0
 	var i: I64 = 0
-	let n = text.Len()
 	for i < n {
-		let step = DecodeUtf8Next(text, i)
-		total += MeasureSingleCodepoint(doc, isStd, fontName, embedIdx, step.cp, fontSize)
-		i = step.nextIdx
+		let b = text.ByteAt(i)
+		if b < 128u8 {
+			i += 1
+		} else {
+			let step = DecodeUtf8Next(text, i)
+			i = step.nextIdx
+		}
+		count += 1
 	}
-	total
+	count as F64 * 0.55 * fontSize
 }
 
-/// Wraps a UTF-8 string into lines fitting within `maxWidthPt` in a single O(N) pass.
-fun WrapCellText(doc: PdfDoc, fontName: String, text: String, fontSize: F64, maxWidthPt: F64) -> List[String] {
-	let lines: List[String] = []
-	if text.Len() == 0 {
-		lines.Push("")
-		return lines
+/// Wraps a UTF-8 string into zero-copy slices appended onto `dst` in a single O(N) pass,
+/// returning the number of lines pushed.
+fun WrapCellTextInto(
+	doc: PdfDoc,
+	isStd: Bool,
+	fontName: String,
+	embedIdx: I64,
+	text: String,
+	fontSize: F64,
+	maxWidthPt: F64,
+	dst: List[String],
+) -> I64 {
+	let startCount = dst.Len()
+	let n = text.Len()
+	if n == 0 {
+		dst.Push("")
+		return 1
 	}
 	let effWidth = if maxWidthPt <= fontSize {
 		fontSize
 	} else {
 		maxWidthPt
 	}
-	let isStd = IsStandardFont(fontName)
-	let embedIdx = if isStd {
-		-1
-	} else {
-		match doc.embedFontIndex.Get(fontName) {
-			.Some(v) => v
-			.None => -1
-		}
-	}
-	let bytes = text.Bytes()
 	var lineStart: I64 = 0
 	var curWidth: F64 = 0.0
 	var i: I64 = 0
-	let n = text.Len()
-	for i < n {
-		let b = text.ByteAt(i)
-		if b == b'\r' {
-			lines.Push(String.FromBytes(bytes[lineStart..i]))
-			if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
-				i += 2
-			} else {
-				i += 1
+	if isStd {
+		let isCourier = fontName == "Courier"
+		let boldAdd: I64 = if fontName == "Helvetica-Bold" { 3 } else { 0 }
+		let scale = fontSize / 100.0
+		let courierW = 0.6 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
 			}
-			lineStart = i
-			curWidth = 0.0
-			continue
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			var nextIdx = i + 1
+			var cw = courierW
+			if !isCourier {
+				if b < 128u8 {
+					var w: I64 = 55
+					if b >= 32u8 && b <= 126u8 {
+						w = HELVETICA_WIDTHS[b as I64 - 32] as I64
+					}
+					cw = (w + boldAdd) as F64 * scale
+				} else {
+					let step = DecodeUtf8Next(text, i)
+					nextIdx = step.nextIdx
+					cw = (55 + boldAdd) as F64 * scale
+				}
+			} else if b >= 128u8 {
+				let step = DecodeUtf8Next(text, i)
+				nextIdx = step.nextIdx
+			}
+			if curWidth + cw > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = cw
+			} else {
+				curWidth += cw
+			}
+			i = nextIdx
 		}
-		if b == b'\n' {
-			lines.Push(String.FromBytes(bytes[lineStart..i]))
-			i += 1
-			lineStart = i
-			curWidth = 0.0
-			continue
+	} else if embedIdx >= 0 {
+		let entry = doc.embedFonts[embedIdx]
+		let upm = entry.parsed.UnitsPerEm() as F64
+		let invUpmScale = if upm > 0.0 { fontSize / upm } else { 0.0 }
+		let fallbackW = 0.5 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			var cp: U32 = 0u32
+			var nextIdx = i + 1
+			if b < 128u8 {
+				cp = b as U32
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				cp = step.cp
+				nextIdx = step.nextIdx
+			}
+			var cw = 0.0
+			if invUpmScale > 0.0 {
+				var gid = entry.parsed.GlyphId(cp)
+				if gid > 0xFFFFu32 {
+					gid = 0u32
+				}
+				cw = match entry.parsed.GlyphMetricsOf(gid) {
+					.Ok(m) => m.advanceWidth as F64 * invUpmScale
+					.Err(_) => fallbackW
+				}
+			}
+			if curWidth + cw > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = cw
+			} else {
+				curWidth += cw
+			}
+			i = nextIdx
 		}
-		let step = DecodeUtf8Next(text, i)
-		let cw = MeasureSingleCodepoint(doc, isStd, fontName, embedIdx, step.cp, fontSize)
-		if curWidth + cw > effWidth && i > lineStart {
-			lines.Push(String.FromBytes(bytes[lineStart..i]))
-			lineStart = i
-			curWidth = cw
-		} else {
-			curWidth += cw
+	} else {
+		let fallbackW = 0.55 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			let nextIdx = if b < 128u8 {
+				i + 1
+			} else {
+				DecodeUtf8Next(text, i).nextIdx
+			}
+			if curWidth + fallbackW > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = fallbackW
+			} else {
+				curWidth += fallbackW
+			}
+			i = nextIdx
 		}
-		i = step.nextIdx
 	}
 	if lineStart < n {
-		lines.Push(String.FromBytes(bytes[lineStart..n]))
+		if lineStart == 0 {
+			dst.Push(text)
+		} else {
+			dst.Push(text.Slice(lineStart, n))
+		}
 	}
-	if lines.Len() == 0 {
-		lines.Push("")
+	if dst.Len() == startCount {
+		dst.Push("")
 	}
-	lines
+	dst.Len() - startCount
 }
 
 def PdfDoc {
@@ -209,17 +357,17 @@ def PdfDoc {
 			let out = pg.content
 			AppendStr(out, "BT /")
 			AppendStr(out, StdFontResName(fontName))
-			AppendStr(out, " ")
+			out.Push(b' ')
 			AppendPdfNum(out, size)
 			AppendStr(out, " Tf ")
 			AppendPdfNum(out, color.r)
-			AppendStr(out, " ")
+			out.Push(b' ')
 			AppendPdfNum(out, color.g)
-			AppendStr(out, " ")
+			out.Push(b' ')
 			AppendPdfNum(out, color.b)
 			AppendStr(out, " rg 1 0 0 1 ")
 			AppendPdfNum(out, x)
-			AppendStr(out, " ")
+			out.Push(b' ')
 			AppendPdfNum(out, y)
 			AppendStr(out, " Tm ")
 			AppendEscapedPdfString(out, text)
@@ -232,26 +380,25 @@ def PdfDoc {
 			.None => return .Err(PdfError.New(.FontError, "pdf-gen: unknown font: " + fontName))
 		}
 		let entry = self.embedFonts[embedIdx]
-		let hex = try EncodeEmbedTextHex(entry, text)
 		let pg = self.pages[pIdx]
 		EnsureEmbedFontRef(pg, embedIdx)
 		let out = pg.content
 		AppendStr(out, "BT /")
 		AppendStr(out, entry.resName)
-		AppendStr(out, " ")
+		out.Push(b' ')
 		AppendPdfNum(out, size)
 		AppendStr(out, " Tf ")
 		AppendPdfNum(out, color.r)
-		AppendStr(out, " ")
+		out.Push(b' ')
 		AppendPdfNum(out, color.g)
-		AppendStr(out, " ")
+		out.Push(b' ')
 		AppendPdfNum(out, color.b)
 		AppendStr(out, " rg 1 0 0 1 ")
 		AppendPdfNum(out, x)
-		AppendStr(out, " ")
+		out.Push(b' ')
 		AppendPdfNum(out, y)
 		AppendStr(out, " Tm ")
-		AppendBytes(out, hex)
+		EncodeEmbedTextHexInto(entry, text, out)
 		AppendStr(out, " Tj ET\n")
 		.Ok(.())
 	}
@@ -534,112 +681,253 @@ def PdfDoc {
 
 		let headerLineH = spec.headerFontSize * spec.lineHeightFactor
 		let bodyLineH = spec.fontSize * spec.lineHeightFactor
+		let isBodyStd = IsStandardFont(fontName)
+		let bodyEmbedIdx = if isBodyStd {
+			-1
+		} else {
+			match self.embedFontIndex.Get(fontName) {
+				.Some(v) => v
+				.None => -1
+			}
+		}
+		let bodyResName = if isBodyStd {
+			StdFontResName(fontName)
+		} else {
+			self.embedFonts[bodyEmbedIdx].resName
+		}
+		let isHeaderStd = IsStandardFont(headerFontName)
+		let headerEmbedIdx = if isHeaderStd { -1 } else { bodyEmbedIdx }
+		let headerResName = if isHeaderStd {
+			StdFontResName(headerFontName)
+		} else {
+			self.embedFonts[headerEmbedIdx].resName
+		}
 
-		// Pre-wrap header cells once.
-		let headerLines = List[List[String]].WithCapacity(numCols)
+		// Pre-wrap header cells once into flat storage.
+		let headerLines = List[String].WithCapacity(numCols)
+		let headerStarts = List[I64].WithCapacity(numCols)
+		let headerCounts = List[I64].WithCapacity(numCols)
 		var maxHeaderLines: I64 = 1
 		var hc: I64 = 0
 		for hc < numCols {
 			let innerW = widths[hc] - spec.rowPaddingPt * 2.0
-			let wl = WrapCellText(*self, headerFontName, spec.headers[hc], spec.headerFontSize, innerW)
-			if wl.Len() > maxHeaderLines {
-				maxHeaderLines = wl.Len()
+			let startIdx = headerLines.Len()
+			let cnt = WrapCellTextInto(
+				*self,
+				isHeaderStd,
+				headerFontName,
+				headerEmbedIdx,
+				spec.headers[hc],
+				spec.headerFontSize,
+				innerW,
+				headerLines,
+			)
+			if cnt > maxHeaderLines {
+				maxHeaderLines = cnt
 			}
-			headerLines.Push(wl)
+			headerStarts.Push(startIdx)
+			headerCounts.Push(cnt)
 			hc += 1
 		}
 		let headerH = maxHeaderLines as F64 * headerLineH + spec.rowPaddingPt * 2.0
 		let tableTopY = size.heightPt - spec.marginPt - headerBandPt
 		let tableBottomY = spec.marginPt + footerBandPt
 
+		// Pre-format invariant table PDF prefixes once into a single small byte arena.
+		let prefixArena = List[U8].WithCapacity(320)
+		let plainRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let plainRectEnd = prefixArena.Len()
+
+		let headerRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q ")
+		AppendPdfNum(prefixArena, spec.headerBgColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerBgColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerBgColor.b)
+		AppendStr(prefixArena, " rg 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let headerRectEnd = prefixArena.Len()
+
+		let zebraRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q ")
+		AppendPdfNum(prefixArena, spec.zebraBgColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.zebraBgColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.zebraBgColor.b)
+		AppendStr(prefixArena, " rg 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let zebraRectEnd = prefixArena.Len()
+
+		let headerTextStart = prefixArena.Len()
+		AppendStr(prefixArena, "BT /")
+		AppendStr(prefixArena, headerResName)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerFontSize)
+		AppendStr(prefixArena, " Tf ")
+		AppendPdfNum(prefixArena, spec.headerTextColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerTextColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerTextColor.b)
+		AppendStr(prefixArena, " rg\n")
+		let headerTextEnd = prefixArena.Len()
+
+		let bodyTextStart = prefixArena.Len()
+		AppendStr(prefixArena, "BT /")
+		AppendStr(prefixArena, bodyResName)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.fontSize)
+		AppendStr(prefixArena, " Tf ")
+		AppendPdfNum(prefixArena, spec.textColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.textColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.textColor.b)
+		AppendStr(prefixArena, " rg\n")
+		let bodyTextEnd = prefixArena.Len()
+
+		let prefixSlice = prefixArena.AsSlice()
+		let plainRowRectPrefix = prefixSlice[plainRectStart..plainRectEnd]
+		let headerRectPrefix = prefixSlice[headerRectStart..headerRectEnd]
+		let zebraRectPrefix = prefixSlice[zebraRectStart..zebraRectEnd]
+		let headerTextPrefix = prefixSlice[headerTextStart..headerTextEnd]
+		let bodyTextPrefix = prefixSlice[bodyTextStart..bodyTextEnd]
+
 		let tablePages: List[I32] = []
 		var curPage = try self.AddPage(size)
+		self.pages[curPage as I64].content.Reserve(8192)
 		tablePages.Push(curPage)
 		var yTop = tableTopY
 
-		try self.DrawTableRow(
+		try self.DrawTableRowFast(
 			curPage,
 			spec.marginPt,
-			yTop,
 			widths,
 			aligns,
 			headerLines,
+			headerStarts,
+			headerCounts,
+			yTop,
 			headerH,
 			spec.headerFontSize,
 			headerLineH,
 			spec.rowPaddingPt,
+			isHeaderStd,
 			headerFontName,
+			headerEmbedIdx,
 			true,
-			spec.headerBgColor,
-			spec.borderColor,
-			spec.headerTextColor,
+			headerRectPrefix,
+			headerTextPrefix,
 		)
 		yTop -= headerH
 
+		// Flat reusable row buffers across all data rows (zero per-row/per-cell list allocations).
+		let rowLines = List[String].WithCapacity(numCols * 2)
+		let rowStarts = List[I64].WithCapacity(numCols)
+		let rowCounts = List[I64].WithCapacity(numCols)
 		var ri: I64 = 0
 		for ri < spec.rows.Len() {
 			let row = spec.rows[ri]
-			let cellLines = List[List[String]].WithCapacity(numCols)
+			rowLines.Clear()
+			rowStarts.Clear()
+			rowCounts.Clear()
 			var maxLines: I64 = 1
 			var ci: I64 = 0
 			for ci < numCols {
 				let cellText = if ci < row.Len() { row[ci] } else { "" }
 				let innerW = widths[ci] - spec.rowPaddingPt * 2.0
-				let wl = WrapCellText(*self, fontName, cellText, spec.fontSize, innerW)
-				if wl.Len() > maxLines {
-					maxLines = wl.Len()
+				let startIdx = rowLines.Len()
+				let cnt = WrapCellTextInto(
+					*self,
+					isBodyStd,
+					fontName,
+					bodyEmbedIdx,
+					cellText,
+					spec.fontSize,
+					innerW,
+					rowLines,
+				)
+				if cnt > maxLines {
+					maxLines = cnt
 				}
-				cellLines.Push(wl)
+				rowStarts.Push(startIdx)
+				rowCounts.Push(cnt)
 				ci += 1
 			}
 			let rowH = maxLines as F64 * bodyLineH + spec.rowPaddingPt * 2.0
 			if yTop - rowH < tableBottomY {
 				curPage = try self.AddPage(size)
+				self.pages[curPage as I64].content.Reserve(8192)
 				tablePages.Push(curPage)
 				yTop = tableTopY
 				if spec.repeatHeader {
-					try self.DrawTableRow(
+					try self.DrawTableRowFast(
 						curPage,
 						spec.marginPt,
-						yTop,
 						widths,
 						aligns,
 						headerLines,
+						headerStarts,
+						headerCounts,
+						yTop,
 						headerH,
 						spec.headerFontSize,
 						headerLineH,
 						spec.rowPaddingPt,
+						isHeaderStd,
 						headerFontName,
+						headerEmbedIdx,
 						true,
-						spec.headerBgColor,
-						spec.borderColor,
-						spec.headerTextColor,
+						headerRectPrefix,
+						headerTextPrefix,
 					)
 					yTop -= headerH
 				}
 			}
 			let fillRow = spec.zebraEnabled && ri % 2 == 1
-			let rowBg = if fillRow {
-				spec.zebraBgColor
+			let rectPrefix = if fillRow {
+				zebraRectPrefix
 			} else {
-				PdfColor.White()
+				plainRowRectPrefix
 			}
-			try self.DrawTableRow(
+			try self.DrawTableRowFast(
 				curPage,
 				spec.marginPt,
-				yTop,
 				widths,
 				aligns,
-				cellLines,
+				rowLines,
+				rowStarts,
+				rowCounts,
+				yTop,
 				rowH,
 				spec.fontSize,
 				bodyLineH,
 				spec.rowPaddingPt,
+				isBodyStd,
 				fontName,
+				bodyEmbedIdx,
 				fillRow,
-				rowBg,
-				spec.borderColor,
-				spec.textColor,
+				rectPrefix,
+				bodyTextPrefix,
 			)
 			yTop -= rowH
 			ri += 1
@@ -650,11 +938,6 @@ def PdfDoc {
 			let mutedColor = PdfColor.Rgb(0.392, 0.455, 0.545)
 			let dividerColor = PdfColor.Rgb(0.886, 0.910, 0.941)
 			let totalPages = self.pages.Len()
-			let isFooterStd = IsStandardFont(fontName)
-			let footerEmbedIdx = match self.embedFontIndex.Get(fontName) {
-				.Some(v) => v
-				.None => -1
-			}
 			let footerFontSize = if spec.fontSize > 8.5 {
 				spec.fontSize - 1.5
 			} else {
@@ -704,9 +987,9 @@ def PdfDoc {
 						let pageLabel = "Page " + (pg as I64 + 1).ToString() + " / " + totalPages.ToString()
 						let labelW = MeasureLineWidth(
 							*self,
-							isFooterStd,
+							isBodyStd,
 							fontName,
-							footerEmbedIdx,
+							bodyEmbedIdx,
 							pageLabel,
 							footerFontSize,
 						)
@@ -720,44 +1003,88 @@ def PdfDoc {
 		.Ok(.())
 	}
 
-	fun DrawTableRow(
+	/// Emits one table row using batched PDF 1.4 path (`q ... re ... B/S Q`) and batched text
+	/// (`BT /Font size Tf r g b rg ... 1 0 0 1 x y Tm (...) Tj ... ET`) operators.
+	fun DrawTableRowFast(
 		var self,
 		page: I32,
 		xStart: F64,
-		yTop: F64,
 		widths: List[F64],
 		aligns: List[TableAlign],
-		cellLines: List[List[String]],
+		flatLines: List[String],
+		colStarts: List[I64],
+		colCounts: List[I64],
+		yTop: F64,
 		rowH: F64,
 		fontSize: F64,
 		lineH: F64,
 		padPt: F64,
+		isStd: Bool,
 		fontName: String,
+		embedIdx: I64,
 		fillBg: Bool,
-		bgColor: PdfColor,
-		borderColor: PdfColor,
-		textColor: PdfColor,
+		rectPrefix: Slice[U8],
+		textPrefix: Slice[U8],
 	) -> Unit ! PdfError {
-		let yBottom = yTop - rowH
-		let isStd = IsStandardFont(fontName)
-		let embedIdx = if isStd {
-			-1
-		} else {
-			match self.embedFontIndex.Get(fontName) {
-				.Some(v) => v
-				.None => -1
+		let numCols = widths.Len()
+		// Validate all cells upfront for WinAnsi compliance before emitting operators.
+		if isStd {
+			var vi: I64 = 0
+			for vi < flatLines.Len() {
+				if !IsWinAnsiPrintable(flatLines[vi]) {
+					return .Err(PdfError.New(
+						.FontError,
+						"pdf-gen: non-ASCII or control text requires an embedded TrueType font (Type0/Identity-H)",
+					))
+				}
+				vi += 1
 			}
 		}
+
+		let pg = self.pages[page as I64]
+		if isStd {
+			EnsureStdFontRef(pg, fontName)
+		} else {
+			EnsureEmbedFontRef(pg, embedIdx)
+		}
+		let out = pg.content
+		let yBottom = yTop - rowH
+
+		// 1. Batched cell background fills and borders in a single graphics state.
+		out.AppendSlice(rectPrefix)
 		var x = xStart
 		var ci: I64 = 0
-		for ci < widths.Len() {
+		for ci < numCols {
 			let cw = widths[ci]
-			try self.DrawRect(page, x, yBottom, cw, rowH, fillBg, true, 0.5, bgColor, borderColor)
-			let lines = cellLines[ci]
+			AppendPdfNum(out, x)
+			out.Push(b' ')
+			AppendPdfNum(out, yBottom)
+			out.Push(b' ')
+			AppendPdfNum(out, cw)
+			out.Push(b' ')
+			AppendPdfNum(out, rowH)
+			AppendStr(out, " re ")
+			x += cw
+			ci += 1
+		}
+		if fillBg {
+			AppendStr(out, "B Q\n")
+		} else {
+			AppendStr(out, "S Q\n")
+		}
+
+		// 2. Batched cell text in a single text object (`BT ... ET`).
+		out.AppendSlice(textPrefix)
+		x = xStart
+		ci = 0
+		for ci < numCols {
+			let cw = widths[ci]
 			let colAlign = aligns[ci]
+			let startIdx = colStarts[ci]
+			let count = colCounts[ci]
 			var li: I64 = 0
-			for li < lines.Len() {
-				let lineText = lines[li]
+			for li < count {
+				let lineText = flatLines[startIdx + li]
 				var textX = x + padPt
 				match colAlign {
 					.Left => {}
@@ -777,12 +1104,23 @@ def PdfDoc {
 					}
 				}
 				let lineY = yTop - padPt - (li as F64 + 0.8) * lineH
-				try self.DrawTextWithFont(page, fontName, textX, lineY, lineText, fontSize, textColor)
+				AppendStr(out, "1 0 0 1 ")
+				AppendPdfNum(out, textX)
+				out.Push(b' ')
+				AppendPdfNum(out, lineY)
+				AppendStr(out, " Tm ")
+				if isStd {
+					AppendEscapedPdfString(out, lineText)
+				} else {
+					EncodeEmbedTextHexInto(self.embedFonts[embedIdx], lineText, out)
+				}
+				AppendStr(out, " Tj\n")
 				li += 1
 			}
 			x += cw
 			ci += 1
 		}
+		AppendStr(out, "ET\n")
 		.Ok(.())
 	}
 }

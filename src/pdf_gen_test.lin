@@ -557,3 +557,46 @@ fun TestEditorialTablePresetHeaderFooterAlignAndZebra(t: ^testing.Test) {
 		.Err(e) => T_AssertErrKind(t, e.kind, .InvalidConfig, "mismatched colAligns")
 	}
 }
+
+@Test
+fun TestRenderIntoParityReuseAndErrorAtomicity(t: ^testing.Test) {
+	var doc = T_MustDoc(t, PdfLimits.Default())
+	doc.SetTitle("RenderInto Test")
+	let p = T_MustPage(t, var doc, PageSize.A4())
+	match doc.DrawText(p, 48.0, 760.0, "Hello RenderInto (ok) \\ 123", 12.0, PdfColor.Black()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DrawText: " + e.ToString())
+	}
+	let expected = T_MustRender(t, doc)
+
+	// Reusable buffer with pre-existing sentinel bytes must be replaced cleanly.
+	var buf: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	match doc.RenderInto(var buf) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RenderInto first call failed: " + e.ToString())
+	}
+	t.Assert(V_BytesEqual(buf, expected), "RenderInto must match Render byte-for-byte")
+
+	// Second call reusing the same buffer must stay identical and valid.
+	match doc.RenderInto(var buf) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RenderInto second call failed: " + e.ToString())
+	}
+	t.Assert(V_BytesEqual(buf, expected), "RenderInto reuse must be idempotent")
+	_ = T_MustValidate(t, buf, "RenderInto")
+
+	// Error atomicity: failing RenderInto must leave caller's buffer untouched.
+	var tightDoc = T_MustDoc(t, PdfLimits{
+		maxPages: 4
+		maxObjects: 4
+		maxImageDim: 4
+		maxFontBytes: 1000
+	})
+	_ = T_MustPage(t, var tightDoc, PageSize.A4())
+	var sentinel: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	match tightDoc.RenderInto(var sentinel) {
+		.Ok(_) => t.Fail("tight RenderInto must fail maxObjects")
+		.Err(e) => T_AssertErrKind(t, e.kind, .LimitExceeded, "RenderInto maxObjects")
+	}
+	t.Assert(V_BytesEqual(sentinel, [1u8, 2u8, 3u8, 4u8]), "RenderInto must not mutate buffer on error")
+}

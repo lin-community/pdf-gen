@@ -131,12 +131,13 @@ fun CreateEmbedFont(name: String, resName: String, rawBytes: List[U8], maxFontBy
 	})
 }
 
-/// Encodes UTF-8 `text` as a 2-byte big-endian GID hex string `<HHHH...>` and records used glyphs.
-fun EncodeEmbedTextHex(entry: EmbedFontEntry, text: String) -> List[U8] ! PdfError {
-	let hex: List[U8] = []
-	hex.Push(b'<')
-	var i: I64 = 0
+/// Encodes UTF-8 `text` as a 2-byte big-endian GID hex string `<HHHH...>` directly onto `out`
+/// and records used glyphs without temporary buffer allocations.
+fun EncodeEmbedTextHexInto(entry: EmbedFontEntry, text: String, out: List[U8]) {
 	let n = text.Len()
+	out.Reserve(n * 4 + 2)
+	out.Push(b'<')
+	var i: I64 = 0
 	for i < n {
 		let step = DecodeUtf8Next(text, i)
 		let cp = step.cp
@@ -145,7 +146,7 @@ fun EncodeEmbedTextHex(entry: EmbedFontEntry, text: String) -> List[U8] ! PdfErr
 		if gid > 0xFFFFu32 {
 			gid = 0u32
 		}
-		AppendHexU16(hex, gid)
+		AppendHexU16(out, gid)
 		let already = match entry.seenGids.Get(gid) {
 			.Some(v) => v
 			.None => false
@@ -155,7 +156,13 @@ fun EncodeEmbedTextHex(entry: EmbedFontEntry, text: String) -> List[U8] ! PdfErr
 			entry.used.Push(UsedGlyph{ gid: gid; codepoint: cp })
 		}
 	}
-	hex.Push(b'>')
+	out.Push(b'>')
+}
+
+/// Encodes UTF-8 `text` as a 2-byte big-endian GID hex string `<HHHH...>` and records used glyphs.
+fun EncodeEmbedTextHex(entry: EmbedFontEntry, text: String) -> List[U8] ! PdfError {
+	let hex = List[U8].WithCapacity(text.Len() * 4 + 2)
+	EncodeEmbedTextHexInto(entry, text, hex)
 	.Ok(hex)
 }
 
@@ -190,7 +197,8 @@ fun MeasureEmbedText(entry: EmbedFontEntry, text: String, sizePt: F64) -> F64 {
 
 /// Builds the `/ToUnicode` CMap stream payload (chunked into <= 100 `beginbfchar` blocks).
 fun BuildToUnicodeCMap(sorted: List[UsedGlyph]) -> List[U8] {
-	let out: List[U8] = []
+	let total = sorted.Len()
+	let out = List[U8].WithCapacity(320 + total * 16)
 	AppendStr(out, "/CIDInit /ProcSet findresource begin\n")
 	AppendStr(out, "12 dict begin\n")
 	AppendStr(out, "begincmap\n")
@@ -201,14 +209,13 @@ fun BuildToUnicodeCMap(sorted: List[UsedGlyph]) -> List[U8] {
 	AppendStr(out, "<0000> <FFFF>\n")
 	AppendStr(out, "endcodespacerange\n")
 	var idx: I64 = 0
-	let total = sorted.Len()
 	for idx < total {
 		var end = idx + 100
 		if end > total {
 			end = total
 		}
 		let count = end - idx
-		AppendStr(out, count.ToString())
+		AppendI64(out, count)
 		AppendStr(out, " beginbfchar\n")
 		var j = idx
 		for j < end {
@@ -238,11 +245,10 @@ fun BuildToUnicodeCMap(sorted: List[UsedGlyph]) -> List[U8] {
 	out
 }
 
-/// Builds the `/W` width array for `CIDFontType2` in 1000-unit glyph space.
-fun BuildWidthArray(entry: EmbedFontEntry, sorted: List[UsedGlyph]) -> String {
+/// Appends the `/W` width array for `CIDFontType2` in 1000-unit glyph space directly onto `dst`.
+fun AppendWidthArray(dst: List[U8], entry: EmbedFontEntry, sorted: List[UsedGlyph]) {
 	let upm = entry.parsed.UnitsPerEm()
-	let sb = StringBuilder.New()
-	sb.Append("[")
+	dst.Push(b'[')
 	var i: I64 = 0
 	let n = sorted.Len()
 	for i < n {
@@ -252,14 +258,14 @@ fun BuildWidthArray(entry: EmbedFontEntry, sorted: List[UsedGlyph]) -> String {
 			endIdx += 1
 		}
 		if i > 0 {
-			sb.AppendByte(b' ')
+			dst.Push(b' ')
 		}
-		sb.Append((startGid as I64).ToString())
-		sb.Append(" [")
+		AppendI64(dst, startGid as I64)
+		AppendStr(dst, " [")
 		var j = i
 		for j <= endIdx {
 			if j > i {
-				sb.AppendByte(b' ')
+				dst.Push(b' ')
 			}
 			var adv = upm
 			match entry.parsed.GlyphMetricsOf(sorted[j].gid) {
@@ -268,14 +274,13 @@ fun BuildWidthArray(entry: EmbedFontEntry, sorted: List[UsedGlyph]) -> String {
 				}
 				.Err(_) => {}
 			}
-			sb.Append(ScaleFontUnit(adv, upm).ToString())
+			AppendI64(dst, ScaleFontUnit(adv, upm))
 			j += 1
 		}
-		sb.Append("]")
+		dst.Push(b']')
 		i = endIdx + 1
 	}
-	sb.Append("]")
-	sb.Build()
+	dst.Push(b']')
 }
 
 /// Materializes the 5 PDF objects (`FontFile2`, `FontDescriptor`, `CIDFontType2`, `ToUnicode`, `Type0`)
@@ -283,6 +288,7 @@ fun BuildWidthArray(entry: EmbedFontEntry, sorted: List[UsedGlyph]) -> String {
 fun EmitEmbedFontObjects(
 	entry: EmbedFontEntry,
 	objects: List[PdfObj],
+	headerArena: List[U8],
 	maxObjects: I64,
 	compress: Bool,
 ) -> I32 ! PdfError {
@@ -301,16 +307,21 @@ fun EmitEmbedFontObjects(
 	} else {
 		entry.rawBytes
 	}
-	let ffHeader: List[U8] = []
-	AppendStr(ffHeader, "<< /Length ")
-	AppendStr(ffHeader, fontStream.Len().ToString())
-	AppendStr(ffHeader, " /Length1 ")
-	AppendStr(ffHeader, rawLen.ToString())
+	let ffStart = headerArena.Len()
+	AppendStr(headerArena, "<< /Length ")
+	AppendI64(headerArena, fontStream.Len())
+	AppendStr(headerArena, " /Length1 ")
+	AppendI64(headerArena, rawLen)
 	if compress {
-		AppendStr(ffHeader, " /Filter /FlateDecode")
+		AppendStr(headerArena, " /Filter /FlateDecode")
 	}
-	AppendStr(ffHeader, " >>")
-	let fontFileId = try PushArenaObj(objects, maxObjects, PdfObj{ header: ffHeader; stream: fontStream; hasStream: true })
+	AppendStr(headerArena, " >>")
+	let fontFileId = try PushArenaObj(objects, maxObjects, PdfObj{
+		headerStart: ffStart
+		headerLen: headerArena.Len() - ffStart
+		stream: fontStream
+		hasStream: true
+	})
 
 	// 2. FontDescriptor
 	let upm = entry.parsed.UnitsPerEm()
@@ -320,39 +331,51 @@ fun EmitEmbedFontObjects(
 	let yMax = ScaleFontUnit(entry.yMax, upm)
 	let asc = ScaleFontUnit(entry.parsed.Ascent(), upm)
 	let desc = ScaleFontUnit(entry.parsed.Descent(), upm)
-	let fdHeader: List[U8] = []
-	AppendStr(fdHeader, "<< /Type /FontDescriptor /FontName /")
-	AppendStr(fdHeader, entry.psName)
-	AppendStr(fdHeader, " /Flags 32 /FontBBox [")
-	AppendStr(fdHeader, xMin.ToString())
-	AppendStr(fdHeader, " ")
-	AppendStr(fdHeader, yMin.ToString())
-	AppendStr(fdHeader, " ")
-	AppendStr(fdHeader, xMax.ToString())
-	AppendStr(fdHeader, " ")
-	AppendStr(fdHeader, yMax.ToString())
-	AppendStr(fdHeader, "] /ItalicAngle 0 /Ascent ")
-	AppendStr(fdHeader, asc.ToString())
-	AppendStr(fdHeader, " /Descent ")
-	AppendStr(fdHeader, desc.ToString())
-	AppendStr(fdHeader, " /CapHeight ")
-	AppendStr(fdHeader, asc.ToString())
-	AppendStr(fdHeader, " /StemV 80 /FontFile2 ")
-	AppendStr(fdHeader, (fontFileId as I64).ToString())
-	AppendStr(fdHeader, " 0 R >>")
-	let fdId = try PushArenaObj(objects, maxObjects, PdfObj{ header: fdHeader; stream: []; hasStream: false })
+	let fdStart = headerArena.Len()
+	AppendStr(headerArena, "<< /Type /FontDescriptor /FontName /")
+	AppendStr(headerArena, entry.psName)
+	AppendStr(headerArena, " /Flags 32 /FontBBox [")
+	AppendI64(headerArena, xMin)
+	headerArena.Push(b' ')
+	AppendI64(headerArena, yMin)
+	headerArena.Push(b' ')
+	AppendI64(headerArena, xMax)
+	headerArena.Push(b' ')
+	AppendI64(headerArena, yMax)
+	AppendStr(headerArena, "] /ItalicAngle 0 /Ascent ")
+	AppendI64(headerArena, asc)
+	AppendStr(headerArena, " /Descent ")
+	AppendI64(headerArena, desc)
+	AppendStr(headerArena, " /CapHeight ")
+	AppendI64(headerArena, asc)
+	AppendStr(headerArena, " /StemV 80 /FontFile2 ")
+	AppendI64(headerArena, fontFileId as I64)
+	AppendStr(headerArena, " 0 R >>")
+	let fdId = try PushArenaObj(objects, maxObjects, PdfObj{
+		headerStart: fdStart
+		headerLen: headerArena.Len() - fdStart
+		stream: []
+		hasStream: false
+	})
 
 	// 3. CIDFontType2
-	let wArr = BuildWidthArray(entry, sorted)
-	let cidHeader: List[U8] = []
-	AppendStr(cidHeader, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /")
-	AppendStr(cidHeader, entry.psName)
-	AppendStr(cidHeader, " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
-	AppendStr(cidHeader, (fdId as I64).ToString())
-	AppendStr(cidHeader, " 0 R /DW 1000 /W ")
-	AppendStr(cidHeader, wArr)
-	AppendStr(cidHeader, " /CIDToGIDMap /Identity >>")
-	let cidId = try PushArenaObj(objects, maxObjects, PdfObj{ header: cidHeader; stream: []; hasStream: false })
+	let cidStart = headerArena.Len()
+	AppendStr(headerArena, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /")
+	AppendStr(headerArena, entry.psName)
+	AppendStr(
+		headerArena,
+		" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ",
+	)
+	AppendI64(headerArena, fdId as I64)
+	AppendStr(headerArena, " 0 R /DW 1000 /W ")
+	AppendWidthArray(headerArena, entry, sorted)
+	AppendStr(headerArena, " /CIDToGIDMap /Identity >>")
+	let cidId = try PushArenaObj(objects, maxObjects, PdfObj{
+		headerStart: cidStart
+		headerLen: headerArena.Len() - cidStart
+		stream: []
+		hasStream: false
+	})
 
 	// 4. ToUnicode CMap stream
 	let cmapRaw = BuildToUnicodeCMap(sorted)
@@ -361,23 +384,33 @@ fun EmitEmbedFontObjects(
 	} else {
 		cmapRaw
 	}
-	let tuHeader: List[U8] = []
-	AppendStr(tuHeader, "<< /Length ")
-	AppendStr(tuHeader, cmapStream.Len().ToString())
+	let tuStart = headerArena.Len()
+	AppendStr(headerArena, "<< /Length ")
+	AppendI64(headerArena, cmapStream.Len())
 	if compress {
-		AppendStr(tuHeader, " /Filter /FlateDecode")
+		AppendStr(headerArena, " /Filter /FlateDecode")
 	}
-	AppendStr(tuHeader, " >>")
-	let tuId = try PushArenaObj(objects, maxObjects, PdfObj{ header: tuHeader; stream: cmapStream; hasStream: true })
+	AppendStr(headerArena, " >>")
+	let tuId = try PushArenaObj(objects, maxObjects, PdfObj{
+		headerStart: tuStart
+		headerLen: headerArena.Len() - tuStart
+		stream: cmapStream
+		hasStream: true
+	})
 
 	// 5. Type0 root font dict
-	let t0Header: List[U8] = []
-	AppendStr(t0Header, "<< /Type /Font /Subtype /Type0 /BaseFont /")
-	AppendStr(t0Header, entry.psName)
-	AppendStr(t0Header, " /Encoding /Identity-H /DescendantFonts [")
-	AppendStr(t0Header, (cidId as I64).ToString())
-	AppendStr(t0Header, " 0 R] /ToUnicode ")
-	AppendStr(t0Header, (tuId as I64).ToString())
-	AppendStr(t0Header, " 0 R >>")
-	PushArenaObj(objects, maxObjects, PdfObj{ header: t0Header; stream: []; hasStream: false })
+	let t0Start = headerArena.Len()
+	AppendStr(headerArena, "<< /Type /Font /Subtype /Type0 /BaseFont /")
+	AppendStr(headerArena, entry.psName)
+	AppendStr(headerArena, " /Encoding /Identity-H /DescendantFonts [")
+	AppendI64(headerArena, cidId as I64)
+	AppendStr(headerArena, " 0 R] /ToUnicode ")
+	AppendI64(headerArena, tuId as I64)
+	AppendStr(headerArena, " 0 R >>")
+	PushArenaObj(objects, maxObjects, PdfObj{
+		headerStart: t0Start
+		headerLen: headerArena.Len() - t0Start
+		stream: []
+		hasStream: false
+	})
 }

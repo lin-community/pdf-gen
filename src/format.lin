@@ -39,6 +39,63 @@ fun AppendSlice(dst: List[U8], src: Slice[U8]) {
 	}
 }
 
+/// Appends a signed 64-bit integer in base-10 ASCII directly onto `dst` with zero heap allocations.
+fun AppendI64(dst: List[U8], v: I64) {
+	if v >= 0 && v < 10 {
+		dst.Push((48 + v) as U8)
+		return
+	}
+	if v >= 10 && v < 100 {
+		dst.Push((48 + v / 10) as U8)
+		dst.Push((48 + v % 10) as U8)
+		return
+	}
+	if v >= 100 && v < 1000 {
+		dst.Push((48 + v / 100) as U8)
+		dst.Push((48 + v / 10 % 10) as U8)
+		dst.Push((48 + v % 10) as U8)
+		return
+	}
+	var x = v
+	if x < 0 {
+		dst.Push(b'-')
+		if x == -9223372036854775807 - 1 {
+			AppendStr(dst, "9223372036854775808")
+			return
+		}
+		x = -x
+	}
+	var digits: Array[U8, 20] = Array.Zero()
+	var cnt: I64 = 0
+	for x > 0 && cnt < 20 {
+		digits[cnt] = (48 + x % 10) as U8
+		x = x / 10
+		cnt += 1
+	}
+	var i = cnt - 1
+	for i >= 0 {
+		dst.Push(digits[i])
+		i -= 1
+	}
+}
+
+/// Appends an `I64` as an exact 10-digit zero-padded decimal byte sequence for PDF `xref` offsets.
+fun AppendXrefOffset(dst: List[U8], offset: I64) {
+	var digits: Array[U8, 10] = Array.Zero()
+	var x = if offset < 0 { 0 } else { offset }
+	var i: I64 = 9
+	for i >= 0 {
+		digits[i] = (48 + x % 10) as U8
+		x = x / 10
+		i -= 1
+	}
+	var j: I64 = 0
+	for j < 10 {
+		dst.Push(digits[j])
+		j += 1
+	}
+}
+
 /// Appends a finite `F64` formatted in PDF real syntax (no scientific notation, max 3 decimals)
 /// directly onto `dst` with zero heap allocations.
 fun AppendPdfNum(dst: List[U8], v: F64) {
@@ -58,8 +115,15 @@ fun AppendPdfNum(dst: List[U8], v: F64) {
 	}
 	var intPart = scaled / 1000
 	let fracPart = scaled % 1000
-	if intPart == 0 {
-		dst.Push(b'0')
+	if intPart < 10 {
+		dst.Push((48 + intPart) as U8)
+	} else if intPart < 100 {
+		dst.Push((48 + intPart / 10) as U8)
+		dst.Push((48 + intPart % 10) as U8)
+	} else if intPart < 1000 {
+		dst.Push((48 + intPart / 100) as U8)
+		dst.Push((48 + intPart / 10 % 10) as U8)
+		dst.Push((48 + intPart % 10) as U8)
 	} else {
 		var digits: Array[U8, 20] = Array.Zero()
 		var cnt: I64 = 0
@@ -98,15 +162,9 @@ fun FmtPdfNum(v: F64) -> String {
 
 /// Formats an `I64` as an exact 10-digit zero-padded decimal string for PDF `xref` offsets.
 fun FmtXrefOffset(offset: I64) -> String {
-	let s = offset.ToString()
-	let sb = StringBuilder.New()
-	var pad = 10 - s.Len()
-	for pad > 0 {
-		sb.AppendByte(b'0')
-		pad -= 1
-	}
-	sb.Append(s)
-	sb.Build()
+	let buf: List[U8] = List[U8].WithCapacity(10)
+	AppendXrefOffset(buf, offset)
+	String.FromBytes(buf.AsSlice())
 }
 
 /// Appends a single byte encoded as 2 uppercase hex digits onto `dst`.
@@ -159,12 +217,22 @@ fun IsWinAnsiPrintable(s: String) -> Bool {
 }
 
 /// Appends a PDF literal string `(...)` with strict escaping for `\`, `(`, `)`, and control bytes.
+/// Bulk-copies unescaped runs via `AppendSlice` to minimize per-byte bounds checks.
 fun AppendEscapedPdfString(dst: List[U8], s: String) {
 	dst.Push(b'(')
-	let n = s.Len()
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var runStart: I64 = 0
 	var i: I64 = 0
 	for i < n {
-		let b = s.ByteAt(i)
+		let b = bs[i]
+		if b >= 32u8 && b < 127u8 && b != b'\\' && b != b'(' && b != b')' {
+			i += 1
+			continue
+		}
+		if i > runStart {
+			dst.AppendSlice(bs[runStart..i])
+		}
 		if b == b'\\' {
 			dst.Push(b'\\')
 			dst.Push(b'\\')
@@ -189,16 +257,18 @@ fun AppendEscapedPdfString(dst: List[U8], s: String) {
 		} else if b == 12u8 {
 			dst.Push(b'\\')
 			dst.Push(b'f')
-		} else if b < 32u8 || b >= 127u8 {
+		} else {
 			let v = b as I64
 			dst.Push(b'\\')
 			dst.Push((48 + ((v >> 6) & 7)) as U8)
 			dst.Push((48 + ((v >> 3) & 7)) as U8)
 			dst.Push((48 + (v & 7)) as U8)
-		} else {
-			dst.Push(b)
 		}
 		i += 1
+		runStart = i
+	}
+	if n > runStart {
+		dst.AppendSlice(bs[runStart..n])
 	}
 	dst.Push(b')')
 }

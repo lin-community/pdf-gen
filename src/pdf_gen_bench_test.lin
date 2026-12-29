@@ -65,6 +65,50 @@ fun BenchGen10PageText(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchGen10PageTextInto(b: ^testing.Bench) {
+	let lines: List[String] = [
+		"PDF 1.4 generation benchmark line alpha 1234567890",
+		"Pure-Lin arena writer with exact 10-digit xref offsets",
+		"Standard-14 WinAnsi Helvetica font layout throughput",
+		#"Deterministic escaping for (parens) and \backslash\"#,
+	]
+	let outBox = box List[U8].WithCapacity(16384)
+	let sink = box 0
+	b.Iter { =>
+		var doc = match PdfDoc.New(PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => panic ("BenchGen10PageTextInto: " + e.ToString())
+		}
+		var p: I64 = 0
+		for p < 10 {
+			let pg = match doc.AddPage(PageSize.A4()) {
+				.Ok(v) => v
+				.Err(e) => panic ("BenchGen10PageTextInto page: " + e.ToString())
+			}
+			var li: I64 = 0
+			for li < 20 {
+				let txt = lines[(p + li) % lines.Len()]
+				match doc.DrawText(pg, 48.0, 780.0 - li as F64 * 28.0, txt, 11.0, PdfColor.Black()) {
+					.Ok(_) => {}
+					.Err(e) => panic ("BenchGen10PageTextInto draw: " + e.ToString())
+				}
+				li += 1
+			}
+			p += 1
+		}
+		match doc.RenderInto(var *outBox) {
+			.Ok(_) => {}
+			.Err(e) => panic ("BenchGen10PageTextInto render: " + e.ToString())
+		}
+		*sink = *sink + (*outBox).Len()
+	}
+	b.Keep(*sink)
+	if *sink <= 0 {
+		panic "BenchGen10PageTextInto sink not consumed"
+	}
+}
+
+@Bench
 fun BenchGen20PageTable(b: ^testing.Bench) {
 	let headers: List[String] = ["ID", "Name", "Description", "Amount", "Status"]
 	let rows = B_MakeTableRows(580)

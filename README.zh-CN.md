@@ -8,11 +8,11 @@
 
 ## 特性
 
-- **扁平 Arena 对象池与精确 `xref` 表**：使用 1-based `List[PdfObj]` 对象池，严格输出 20 字节 `xref` 条目、`startxref` 与 `trailer`，并内置零分配 `AppendPdfNum` 与批量 `AppendSlice` 流序列化辅助函数。
+- **扁平 Arena 对象池与精确 `xref` 表**：使用 1-based `List[PdfObj]` 对象池与单一扁平 `headerArena`，严格输出 20 字节 `xref` 条目、`startxref` 与 `trailer`，内置零分配 `AppendI64`/`AppendPdfNum`/`AppendXrefOffset`、分块拷贝 `AppendEscapedPdfString` 以及错误原子化的 `RenderInto(var out: List[U8])`。
 - **`FlateDecode` 压缩**：复用 `gzip.ZlibCompress` 压缩内容流、嵌入字体流、`ToUnicode` CMap 与图像 XObject（可通过 `SetCompression(false)` 关闭）。
 - **Standard-14 WinAnsi 字体**：支持 `Helvetica`、`Helvetica-Bold`、`Times-Roman`、`Courier`，严格转义字符串并拒收非 ASCII / 控制字节（**严禁**将原始 UTF-8 塞入 WinAnsi）。
 - **TrueType CJK 规范嵌入**：按 PDF 1.4 规范写出 `/Subtype /Type0` + `/Encoding /Identity-H` + `/CIDFontType2` + `/FontDescriptor`（含 `/Length1` 与 `FlateDecode` 的 `/FontFile2`）+ `/W` 字宽数组 + `/ToUnicode` CMap（按 `<= 100` 条 `beginbfchar` 分块）+ 2 字节大端 GID 十六进制串（`<004A...>`）。
-- **自动分页表格**：`AddTable(size, TableSpec)` 单遍 $O(N)$ 换行支持 ASCII 与中文混排，跨页自动重复表头，并内置现代商务默认预设（`#F1F5F9` 加粗表头、淡雅 `#F8FAFC` 斑马纹交替行、`#E2E8F0` 细边框、`1.45×` 行高、`TableAlign` 列对齐、可选页眉分隔线与 `Page X / Y` 页脚）。
+- **自动分页表格**：`AddTable(size, TableSpec)` 使用零拷贝切片与扁平复用行缓冲单遍 $O(N)$ 换行支持 ASCII 与中文混排，按行合批输出 PDF 1.4 边框填充（`q ... re B/S Q`）与文本块（`BT ... ET`），跨页自动重复表头，并内置现代商务默认预设（`#F1F5F9` 加粗表头、淡雅 `#F8FAFC` 斑马纹交替行、`#E2E8F0` 细边框、`1.45×` 行高、`TableAlign` 列对齐、可选页眉分隔线与 `Page X / Y` 页脚）。
 - **矢量图形与图像 XObject**：支持 `DrawLine`、`DrawRect`（填充/描边/双开）、`DrawImageRgb`（`DeviceRGB`）与 `DrawImageRgba`（`DeviceRGB` + `/SMask` `DeviceGray` 透明通道）。
 - **分配前硬预算**：`PdfLimits` 在分配前校验 `maxPages`、`maxObjects`、`maxImageDim` 与 `maxFontBytes`，统一返回结构化 `PdfError`。
 - **可移植核心**：`WriteToFile` 隔离在 `@file:When(BuildTarget.HAS_FS)` 中，采用同目录临时文件 → `Sync()` → `Close()` → `Rename()`。
@@ -23,10 +23,10 @@
 
 ```toml
 [dependencies]
-pdf_gen = { pkg = "lin-community/pdf-gen", version = "0.1.3" }
+pdf_gen = { pkg = "lin-community/pdf-gen", version = "0.1.4" }
 ```
 
-要求 Lin `>=0.22.0`。
+要求 Lin `>=0.21.0`。
 
 ## 快速上手
 
@@ -79,6 +79,7 @@ try doc.WriteToFile("report.pdf")
 | `DrawImageRgb` / `DrawImageRgba` | 嵌入 RGB24 或 RGBA8（含 `/SMask`）图像 XObject |
 | `AddTable(size, spec)` | 自动分页表格布局 |
 | `Render() -> List[U8]` | 确定性、幂等的 PDF 1.4 字节序列化 |
+| `RenderInto(var out: List[U8])` | 写入调用方可复用缓冲的 PDF 1.4 序列化（失败时原子不修改缓冲） |
 | `WriteToFile(path)` | 临时文件安全写入（仅 `HAS_FS`）：`Sync()` → `Close()` → `Rename()` |
 
 ## 测试与验证
@@ -88,23 +89,24 @@ lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench . --opt speed --samples 5 --time 200ms
 ```
 
 全部测试在内存中构造紧凑 TrueType 测试字体（含 ASCII 与中文码点），**零外网字体下载**。测试集内置极简 PDF 1.4 自验器，逐条校验 `%PDF-1.4`、`startxref`/`%%EOF`、每条 20 字节 `xref` 偏移精确命中 `N 0 obj`、`stream`/`endstream` 配对与 `/Length`、所有 `/FlateDecode` 流 zlib 解压有效，并覆盖 50 页 × 30 行 × 6 列中文+ASCII 表格压测与 4 协程 `--race` 并发生成测试。
 
 ## 性能基准（Performance Baselines）
 
-历史基线，实测环境：[Lin](https://github.com/linlang-dev/lin) `0.20.2`（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`），早于零分配 `AppendPdfNum` 与批量 `AppendSlice` 优化：
+实测环境：[Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1`（`aarch64-macos`，`lin bench . --opt speed --samples 5 --time 200ms`）：
 
-| 基准项 | 中位数 | +/- | 均值 | 吞吐 | B/op | allocs/op |
+| 基准项 | `0.1.3` 中位数 | `0.1.4` 中位数 | 加速比 | `0.1.3` allocs/op | `0.1.4` allocs/op | `0.1.4` B/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchGen10PageText` | 24.7 ms | 43.9% | 22.1 ms | - | 1.2 MB | 3,396 |
-| `BenchGen20PageTable` | 433.4 ms | 7.8% | 444.4 ms | - | 15.4 MB | 198,297 |
-| `BenchFlateStream64KB` | 2.6 ms | 30.4% | 2.9 ms | 24.2 MB/s | 631.8 KB | 42 |
-| `BenchEmbedImage` | 27.8 ms | 27.1% | 28.8 ms | 1.7 MB/s | 3.7 MB | 237 |
+| `BenchGen10PageText` | 915.0 us | 776.6 us | 1.18× | 775 | 419 | 1.1 MB |
+| `BenchGen10PageTextInto` | - | 775.8 us | - | - | 417 | 1.1 MB |
+| `BenchGen20PageTable` | 15.2 ms | 8.5 ms | 1.79× | 12,609 | 1,130 | 9.6 MB |
+| `BenchFlateStream64KB` | 374.6 us | 373.7 us | 1.00× | 42 | 42 | 631.8 KB |
+| `BenchEmbedImage` | 3.0 ms | 2.9 ms | 1.03× | 163 | 98 | 3.7 MB |
 
-*说明*：在历史 `0.20.2` 基线中，`BenchGen20PageTable`（580 行 × 5 列，约 20 页）主要耗时与分配来自每个绘制指令的数值格式化（`FmtPdfNum`）；后续版本已替换为零分配 `AppendPdfNum` 与批量 `AppendSlice` 辅助函数。
+*说明*：`0.1.4` 将表格单元格换行改为零拷贝切片与扁平复用行缓冲，合批输出每行边框/填充与 `BT ... ET` 文本指令，将所有间接对象字典头合并到单一扁平 `headerArena` 并采用零分配 `AppendI64`/`AppendXrefOffset`，且 Type0 十六进制 GID 直接写入页面内容流。多页场景剩余耗时与分配主要来自 `gzip.ZlibCompress`（每页约 `42` 次分配）。
 
 ## 已知限制（Known Limitations）
 
