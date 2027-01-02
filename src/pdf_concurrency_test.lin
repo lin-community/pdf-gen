@@ -17,14 +17,8 @@ fun T_CloneBytes(src: List[U8]) -> List[U8] {
 
 @Test
 fun TestConcurrentGenerateRace(t: ^testing.Test) {
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-069 (Lin 0.20.2's direct-mapped 16,384-slot
-	// race table in runtime/native/native_gc.lin has no LinRaceFree hook on GC heap reuse).
-	// Running gzip.ZlibCompress's large short-lived hash tables concurrently across 4 workers
-	// triggers intermittent false-positive exit 66 (curWrite=1, prevWrite=0). Per-worker font
-	// buffers with SetCompression(false) keep 4 real parallel workers executing full CJK
-	// Type0/Identity-H font embedding, image XObjects, arena xref rendering, and PDF 1.4
-	// validation concurrently; FlateDecode zlib compression/decompression is verified across
-	// all remaining tests including the 50-page CJK stress test under --race.
+	// 4 real parallel workers executing full CJK Type0/Identity-H font embedding,
+	// image XObjects, FlateDecode compression, arena xref rendering, and PDF 1.4 validation.
 	let fontBytes = T_BuildTestCjkFont(T_DefaultCjkCodepoints())
 	let workerFonts: List[List[U8]] = []
 	var wf: I64 = 0
@@ -49,7 +43,6 @@ fun TestConcurrentGenerateRace(t: ^testing.Test) {
 					}
 				}
 				doc.SetTitle("Worker " + workerId.ToString())
-				doc.SetCompression(false)
 				match doc.AddFont("CJK", localFont) {
 					.Ok(_) => {}
 					.Err(_) => {

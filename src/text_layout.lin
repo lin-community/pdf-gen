@@ -1,0 +1,319 @@
+//! Page resource tracking, font metrics measurement, and single-pass UTF-8 line wrapping for `pdf-gen`.
+
+@Inline
+fun CheckPageIndex(page: I32, pageCount: I64) -> I64 ! PdfError {
+	let idx = page as I64
+	if idx < 0 || idx >= pageCount {
+		return .Err(PdfError.New(.InvalidConfig, "pdf-gen: page index out of range"))
+	}
+	.Ok(idx)
+}
+
+fun EnsureStdFontRef(pg: PdfPageData, fontName: String) {
+	var i: I64 = 0
+	for i < pg.usedStdFonts.Len() {
+		if pg.usedStdFonts[i] == fontName {
+			return
+		}
+		i += 1
+	}
+	pg.usedStdFonts.Push(fontName)
+}
+
+fun EnsureEmbedFontRef(pg: PdfPageData, idx: I64) {
+	var i: I64 = 0
+	for i < pg.usedEmbedFonts.Len() {
+		if pg.usedEmbedFonts[i] == idx {
+			return
+		}
+		i += 1
+	}
+	pg.usedEmbedFonts.Push(idx)
+}
+
+fun EnsureImageRef(pg: PdfPageData, idx: I64) {
+	var i: I64 = 0
+	for i < pg.usedImages.Len() {
+		if pg.usedImages[i] == idx {
+			return
+		}
+		i += 1
+	}
+	pg.usedImages.Push(idx)
+}
+
+/// Returns the canonical page-local PDF resource name for a Standard-14 font.
+@Inline
+fun StdFontResName(fontName: String) -> String {
+	if fontName == "Helvetica" {
+		return "StdH"
+	}
+	if fontName == "Helvetica-Bold" {
+		return "StdHB"
+	}
+	if fontName == "Times-Roman" {
+		return "StdTR"
+	}
+	"StdC"
+}
+
+/// Measures the advance width in points of a UTF-8 string without allocating.
+fun MeasureLineWidth(doc: PdfDoc, isStd: Bool, fontName: String, embedIdx: I64, text: String, fontSize: F64) -> F64 {
+	let n = text.Len()
+	if n == 0 {
+		return 0.0
+	}
+	if isStd {
+		if fontName == "Courier" {
+			return n as F64 * 0.6 * fontSize
+		}
+		let boldAdd: I64 = if fontName == "Helvetica-Bold" { 3 } else { 0 }
+		var totalUnits: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let b = text.ByteAt(i)
+			if b < 128u8 {
+				var w: I64 = 55
+				if b >= 32u8 && b <= 126u8 {
+					w = HELVETICA_WIDTHS[b as I64 - 32] as I64
+				}
+				totalUnits += w + boldAdd
+				i += 1
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				totalUnits += 55 + boldAdd
+				i = step.nextIdx
+			}
+		}
+		return totalUnits as F64 / 100.0 * fontSize
+	}
+	if embedIdx >= 0 {
+		let entry = doc.embedFonts[embedIdx]
+		let upm = entry.parsed.UnitsPerEm() as F64
+		if upm <= 0.0 {
+			return 0.0
+		}
+		var totalUnits: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let b = text.ByteAt(i)
+			var cp: U32 = 0u32
+			if b < 128u8 {
+				cp = b as U32
+				i += 1
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				cp = step.cp
+				i = step.nextIdx
+			}
+			var gid = entry.parsed.GlyphId(cp)
+			if gid > 0xFFFFu32 {
+				gid = 0u32
+			}
+			match entry.parsed.GlyphMetricsOf(gid) {
+				.Ok(m) => {
+					totalUnits += m.advanceWidth
+				}
+				.Err(_) => {
+					totalUnits += upm as I64 / 2
+				}
+			}
+		}
+		return totalUnits as F64 / upm * fontSize
+	}
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = text.ByteAt(i)
+		if b < 128u8 {
+			i += 1
+		} else {
+			let step = DecodeUtf8Next(text, i)
+			i = step.nextIdx
+		}
+		count += 1
+	}
+	count as F64 * 0.55 * fontSize
+}
+
+/// Wraps a UTF-8 string into zero-copy slices appended onto `dst` in a single O(N) pass,
+/// returning the number of lines pushed.
+fun WrapCellTextInto(
+	doc: PdfDoc,
+	isStd: Bool,
+	fontName: String,
+	embedIdx: I64,
+	text: String,
+	fontSize: F64,
+	maxWidthPt: F64,
+	dst: List[String],
+) -> I64 {
+	let startCount = dst.Len()
+	let n = text.Len()
+	if n == 0 {
+		dst.Push("")
+		return 1
+	}
+	let effWidth = if maxWidthPt <= fontSize {
+		fontSize
+	} else {
+		maxWidthPt
+	}
+	var lineStart: I64 = 0
+	var curWidth: F64 = 0.0
+	var i: I64 = 0
+	if isStd {
+		let isCourier = fontName == "Courier"
+		let boldAdd: I64 = if fontName == "Helvetica-Bold" { 3 } else { 0 }
+		let scale = fontSize / 100.0
+		let courierW = 0.6 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			var nextIdx = i + 1
+			var cw = courierW
+			if !isCourier {
+				if b < 128u8 {
+					var w: I64 = 55
+					if b >= 32u8 && b <= 126u8 {
+						w = HELVETICA_WIDTHS[b as I64 - 32] as I64
+					}
+					cw = (w + boldAdd) as F64 * scale
+				} else {
+					let step = DecodeUtf8Next(text, i)
+					nextIdx = step.nextIdx
+					cw = (55 + boldAdd) as F64 * scale
+				}
+			} else if b >= 128u8 {
+				let step = DecodeUtf8Next(text, i)
+				nextIdx = step.nextIdx
+			}
+			if curWidth + cw > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = cw
+			} else {
+				curWidth += cw
+			}
+			i = nextIdx
+		}
+	} else if embedIdx >= 0 {
+		let entry = doc.embedFonts[embedIdx]
+		let upm = entry.parsed.UnitsPerEm() as F64
+		let invUpmScale = if upm > 0.0 { fontSize / upm } else { 0.0 }
+		let fallbackW = 0.5 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			var cp: U32 = 0u32
+			var nextIdx = i + 1
+			if b < 128u8 {
+				cp = b as U32
+			} else {
+				let step = DecodeUtf8Next(text, i)
+				cp = step.cp
+				nextIdx = step.nextIdx
+			}
+			var cw = 0.0
+			if invUpmScale > 0.0 {
+				var gid = entry.parsed.GlyphId(cp)
+				if gid > 0xFFFFu32 {
+					gid = 0u32
+				}
+				cw = match entry.parsed.GlyphMetricsOf(gid) {
+					.Ok(m) => m.advanceWidth as F64 * invUpmScale
+					.Err(_) => fallbackW
+				}
+			}
+			if curWidth + cw > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = cw
+			} else {
+				curWidth += cw
+			}
+			i = nextIdx
+		}
+	} else {
+		let fallbackW = 0.55 * fontSize
+		for i < n {
+			let b = text.ByteAt(i)
+			if b == b'\r' {
+				dst.Push(text.Slice(lineStart, i))
+				if i + 1 < n && text.ByteAt(i + 1) == b'\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			if b == b'\n' {
+				dst.Push(text.Slice(lineStart, i))
+				i += 1
+				lineStart = i
+				curWidth = 0.0
+				continue
+			}
+			let nextIdx = if b < 128u8 {
+				i + 1
+			} else {
+				DecodeUtf8Next(text, i).nextIdx
+			}
+			if curWidth + fallbackW > effWidth && i > lineStart {
+				dst.Push(text.Slice(lineStart, i))
+				lineStart = i
+				curWidth = fallbackW
+			} else {
+				curWidth += fallbackW
+			}
+			i = nextIdx
+		}
+	}
+	if lineStart < n {
+		if lineStart == 0 {
+			dst.Push(text)
+		} else {
+			dst.Push(text.Slice(lineStart, n))
+		}
+	}
+	if dst.Len() == startCount {
+		dst.Push("")
+	}
+	dst.Len() - startCount
+}

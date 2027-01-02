@@ -1,0 +1,541 @@
+//! Auto-paginated table layout and batched PDF 1.4 row emitter for `PdfDoc`.
+
+def PdfDoc {
+	/// Lays out an automatically paginated table across one or more pages of `size`.
+	pub fun AddTable(var self, size: PageSize, spec: TableSpec) -> Unit ! PdfError {
+		try CheckPositive(size.widthPt, "page.widthPt")
+		try CheckPositive(size.heightPt, "page.heightPt")
+		try CheckPositive(spec.fontSize, "table.fontSize")
+		try CheckPositive(spec.headerFontSize, "table.headerFontSize")
+		try CheckNonNegative(spec.marginPt, "table.marginPt")
+		try CheckNonNegative(spec.rowPaddingPt, "table.rowPaddingPt")
+		try CheckPositive(spec.lineHeightFactor, "table.lineHeightFactor")
+		try CheckColor(spec.borderColor)
+		try CheckColor(spec.headerBgColor)
+		try CheckColor(spec.headerTextColor)
+		try CheckColor(spec.zebraBgColor)
+		try CheckColor(spec.textColor)
+
+		let numCols = spec.headers.Len()
+		if numCols == 0 {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: table headers must not be empty"))
+		}
+		let hasHeaderBand = spec.headerText.Len() > 0
+		let hasFooterBand = spec.footerText.Len() > 0 || spec.showPageNumbers
+		let headerBandPt = if hasHeaderBand {
+			spec.headerFontSize * 1.45 + 10.0
+		} else {
+			0.0
+		}
+		let footerBandPt = if hasFooterBand {
+			spec.fontSize * 1.45 + 10.0
+		} else {
+			0.0
+		}
+		let contentW = size.widthPt - spec.marginPt * 2.0
+		let contentH = size.heightPt - spec.marginPt * 2.0 - headerBandPt - footerBandPt
+		if contentW <= 10.0 || contentH <= 10.0 {
+			return .Err(PdfError.New(.InvalidCoord, "pdf-gen: table margins leave insufficient drawable area"))
+		}
+
+		let fontName = if spec.fontName.Len() > 0 {
+			spec.fontName
+		} else {
+			self.activeFont
+		}
+		if !IsStandardFont(fontName) {
+			match self.embedFontIndex.Get(fontName) {
+				.Some(_) => {}
+				.None => return .Err(PdfError.New(.FontError, "pdf-gen: unknown table font: " + fontName))
+			}
+		}
+		// Use Helvetica-Bold automatically for crisp Standard-14 table headers when body is Helvetica.
+		let headerFontName = if fontName == "Helvetica" {
+			"Helvetica-Bold"
+		} else {
+			fontName
+		}
+
+		// Resolve column widths (equal split when unspecified).
+		let widths = List[F64].WithCapacity(numCols)
+		if spec.colWidths.Len() == numCols {
+			var ci: I64 = 0
+			for ci < numCols {
+				try CheckPositive(spec.colWidths[ci], "table.colWidths")
+				widths.Push(spec.colWidths[ci])
+				ci += 1
+			}
+		} else if spec.colWidths.Len() == 0 {
+			let eqW = contentW / numCols as F64
+			var ci: I64 = 0
+			for ci < numCols {
+				widths.Push(eqW)
+				ci += 1
+			}
+		} else {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: colWidths length must match headers length or be empty"))
+		}
+
+		// Resolve column alignments (default Left when unspecified).
+		let aligns = List[TableAlign].WithCapacity(numCols)
+		if spec.colAligns.Len() == numCols {
+			var ci: I64 = 0
+			for ci < numCols {
+				aligns.Push(spec.colAligns[ci])
+				ci += 1
+			}
+		} else if spec.colAligns.Len() == 0 {
+			var ci: I64 = 0
+			for ci < numCols {
+				aligns.Push(.Left)
+				ci += 1
+			}
+		} else {
+			return .Err(PdfError.New(.InvalidConfig, "pdf-gen: colAligns length must match headers length or be empty"))
+		}
+
+		let headerLineH = spec.headerFontSize * spec.lineHeightFactor
+		let bodyLineH = spec.fontSize * spec.lineHeightFactor
+		let isBodyStd = IsStandardFont(fontName)
+		let bodyEmbedIdx = if isBodyStd {
+			-1
+		} else {
+			match self.embedFontIndex.Get(fontName) {
+				.Some(v) => v
+				.None => -1
+			}
+		}
+		let bodyResName = if isBodyStd {
+			StdFontResName(fontName)
+		} else {
+			self.embedFonts[bodyEmbedIdx].resName
+		}
+		let isHeaderStd = IsStandardFont(headerFontName)
+		let headerEmbedIdx = if isHeaderStd { -1 } else { bodyEmbedIdx }
+		let headerResName = if isHeaderStd {
+			StdFontResName(headerFontName)
+		} else {
+			self.embedFonts[headerEmbedIdx].resName
+		}
+
+		// Pre-wrap header cells once into flat storage.
+		let headerLines = List[String].WithCapacity(numCols)
+		let headerStarts = List[I64].WithCapacity(numCols)
+		let headerCounts = List[I64].WithCapacity(numCols)
+		var maxHeaderLines: I64 = 1
+		var hc: I64 = 0
+		for hc < numCols {
+			let innerW = widths[hc] - spec.rowPaddingPt * 2.0
+			let startIdx = headerLines.Len()
+			let cnt = WrapCellTextInto(
+				*self,
+				isHeaderStd,
+				headerFontName,
+				headerEmbedIdx,
+				spec.headers[hc],
+				spec.headerFontSize,
+				innerW,
+				headerLines,
+			)
+			if cnt > maxHeaderLines {
+				maxHeaderLines = cnt
+			}
+			headerStarts.Push(startIdx)
+			headerCounts.Push(cnt)
+			hc += 1
+		}
+		let headerH = maxHeaderLines as F64 * headerLineH + spec.rowPaddingPt * 2.0
+		let tableTopY = size.heightPt - spec.marginPt - headerBandPt
+		let tableBottomY = spec.marginPt + footerBandPt
+
+		// Pre-format invariant table PDF prefixes once into a single small byte arena.
+		let prefixArena = List[U8].WithCapacity(320)
+		let plainRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let plainRectEnd = prefixArena.Len()
+
+		let headerRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q ")
+		AppendPdfNum(prefixArena, spec.headerBgColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerBgColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerBgColor.b)
+		AppendStr(prefixArena, " rg 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let headerRectEnd = prefixArena.Len()
+
+		let zebraRectStart = prefixArena.Len()
+		AppendStr(prefixArena, "q ")
+		AppendPdfNum(prefixArena, spec.zebraBgColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.zebraBgColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.zebraBgColor.b)
+		AppendStr(prefixArena, " rg 0.5 w ")
+		AppendPdfNum(prefixArena, spec.borderColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.borderColor.b)
+		AppendStr(prefixArena, " RG ")
+		let zebraRectEnd = prefixArena.Len()
+
+		let headerTextStart = prefixArena.Len()
+		AppendStr(prefixArena, "BT /")
+		AppendStr(prefixArena, headerResName)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerFontSize)
+		AppendStr(prefixArena, " Tf ")
+		AppendPdfNum(prefixArena, spec.headerTextColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerTextColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.headerTextColor.b)
+		AppendStr(prefixArena, " rg\n")
+		let headerTextEnd = prefixArena.Len()
+
+		let bodyTextStart = prefixArena.Len()
+		AppendStr(prefixArena, "BT /")
+		AppendStr(prefixArena, bodyResName)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.fontSize)
+		AppendStr(prefixArena, " Tf ")
+		AppendPdfNum(prefixArena, spec.textColor.r)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.textColor.g)
+		prefixArena.Push(b' ')
+		AppendPdfNum(prefixArena, spec.textColor.b)
+		AppendStr(prefixArena, " rg\n")
+		let bodyTextEnd = prefixArena.Len()
+
+		let prefixSlice = prefixArena.AsSlice()
+		let plainRowRectPrefix = prefixSlice[plainRectStart..plainRectEnd]
+		let headerRectPrefix = prefixSlice[headerRectStart..headerRectEnd]
+		let zebraRectPrefix = prefixSlice[zebraRectStart..zebraRectEnd]
+		let headerTextPrefix = prefixSlice[headerTextStart..headerTextEnd]
+		let bodyTextPrefix = prefixSlice[bodyTextStart..bodyTextEnd]
+
+		let tablePages: List[I32] = []
+		var curPage = try self.AddPage(size)
+		self.pages[curPage as I64].content.Reserve(8192)
+		tablePages.Push(curPage)
+		var yTop = tableTopY
+
+		try self.DrawTableRowFast(
+			curPage,
+			spec.marginPt,
+			widths,
+			aligns,
+			headerLines,
+			headerStarts,
+			headerCounts,
+			yTop,
+			headerH,
+			spec.headerFontSize,
+			headerLineH,
+			spec.rowPaddingPt,
+			isHeaderStd,
+			headerFontName,
+			headerEmbedIdx,
+			true,
+			headerRectPrefix,
+			headerTextPrefix,
+		)
+		yTop -= headerH
+
+		// Flat reusable row buffers across all data rows (zero per-row/per-cell list allocations).
+		let rowLines = List[String].WithCapacity(numCols * 2)
+		let rowStarts = List[I64].WithCapacity(numCols)
+		let rowCounts = List[I64].WithCapacity(numCols)
+		var ri: I64 = 0
+		for ri < spec.rows.Len() {
+			let row = spec.rows[ri]
+			rowLines.Clear()
+			rowStarts.Clear()
+			rowCounts.Clear()
+			var maxLines: I64 = 1
+			var ci: I64 = 0
+			for ci < numCols {
+				let cellText = if ci < row.Len() { row[ci] } else { "" }
+				let innerW = widths[ci] - spec.rowPaddingPt * 2.0
+				let startIdx = rowLines.Len()
+				let cnt = WrapCellTextInto(
+					*self,
+					isBodyStd,
+					fontName,
+					bodyEmbedIdx,
+					cellText,
+					spec.fontSize,
+					innerW,
+					rowLines,
+				)
+				if cnt > maxLines {
+					maxLines = cnt
+				}
+				rowStarts.Push(startIdx)
+				rowCounts.Push(cnt)
+				ci += 1
+			}
+			let rowH = maxLines as F64 * bodyLineH + spec.rowPaddingPt * 2.0
+			if yTop - rowH < tableBottomY {
+				curPage = try self.AddPage(size)
+				self.pages[curPage as I64].content.Reserve(8192)
+				tablePages.Push(curPage)
+				yTop = tableTopY
+				if spec.repeatHeader {
+					try self.DrawTableRowFast(
+						curPage,
+						spec.marginPt,
+						widths,
+						aligns,
+						headerLines,
+						headerStarts,
+						headerCounts,
+						yTop,
+						headerH,
+						spec.headerFontSize,
+						headerLineH,
+						spec.rowPaddingPt,
+						isHeaderStd,
+						headerFontName,
+						headerEmbedIdx,
+						true,
+						headerRectPrefix,
+						headerTextPrefix,
+					)
+					yTop -= headerH
+				}
+			}
+			let fillRow = spec.zebraEnabled && ri % 2 == 1
+			let rectPrefix = if fillRow {
+				zebraRectPrefix
+			} else {
+				plainRowRectPrefix
+			}
+			try self.DrawTableRowFast(
+				curPage,
+				spec.marginPt,
+				widths,
+				aligns,
+				rowLines,
+				rowStarts,
+				rowCounts,
+				yTop,
+				rowH,
+				spec.fontSize,
+				bodyLineH,
+				spec.rowPaddingPt,
+				isBodyStd,
+				fontName,
+				bodyEmbedIdx,
+				fillRow,
+				rectPrefix,
+				bodyTextPrefix,
+			)
+			yTop -= rowH
+			ri += 1
+		}
+
+		// Stamp optional running header divider and footer (including accurate `Page X / Y`).
+		if hasHeaderBand || hasFooterBand {
+			let mutedColor = PdfColor.Rgb(0.392, 0.455, 0.545)
+			let dividerColor = PdfColor.Rgb(0.886, 0.910, 0.941)
+			let totalPages = self.pages.Len()
+			let footerFontSize = if spec.fontSize > 8.5 {
+				spec.fontSize - 1.5
+			} else {
+				spec.fontSize
+			}
+			var tpi: I64 = 0
+			for tpi < tablePages.Len() {
+				let pg = tablePages[tpi]
+				if hasHeaderBand {
+					let headerY = size.heightPt - spec.marginPt - spec.headerFontSize
+					let lineY = size.heightPt - spec.marginPt - headerBandPt + 4.0
+					try self.DrawTextWithFont(
+						pg,
+						headerFontName,
+						spec.marginPt,
+						headerY,
+						spec.headerText,
+						spec.headerFontSize,
+						spec.headerTextColor,
+					)
+					try self.DrawLine(pg, spec.marginPt, lineY, size.widthPt - spec.marginPt, lineY, 0.5, dividerColor)
+				}
+				if hasFooterBand {
+					let footerLineY = spec.marginPt + footerBandPt - 4.0
+					let footerY = spec.marginPt + 2.0
+					try self.DrawLine(
+						pg,
+						spec.marginPt,
+						footerLineY,
+						size.widthPt - spec.marginPt,
+						footerLineY,
+						0.5,
+						dividerColor,
+					)
+					if spec.footerText.Len() > 0 {
+						try self.DrawTextWithFont(
+							pg,
+							fontName,
+							spec.marginPt,
+							footerY,
+							spec.footerText,
+							footerFontSize,
+							mutedColor,
+						)
+					}
+					if spec.showPageNumbers {
+						let pageLabel = "Page " + (pg as I64 + 1).ToString() + " / " + totalPages.ToString()
+						let labelW = MeasureLineWidth(
+							*self,
+							isBodyStd,
+							fontName,
+							bodyEmbedIdx,
+							pageLabel,
+							footerFontSize,
+						)
+						let labelX = size.widthPt - spec.marginPt - labelW
+						try self.DrawTextWithFont(pg, fontName, labelX, footerY, pageLabel, footerFontSize, mutedColor)
+					}
+				}
+				tpi += 1
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Emits one table row using batched PDF 1.4 path (`q ... re ... B/S Q`) and batched text
+	/// (`BT /Font size Tf r g b rg ... 1 0 0 1 x y Tm (...) Tj ... ET`) operators.
+	fun DrawTableRowFast(
+		var self,
+		page: I32,
+		xStart: F64,
+		widths: List[F64],
+		aligns: List[TableAlign],
+		flatLines: List[String],
+		colStarts: List[I64],
+		colCounts: List[I64],
+		yTop: F64,
+		rowH: F64,
+		fontSize: F64,
+		lineH: F64,
+		padPt: F64,
+		isStd: Bool,
+		fontName: String,
+		embedIdx: I64,
+		fillBg: Bool,
+		rectPrefix: Slice[U8],
+		textPrefix: Slice[U8],
+	) -> Unit ! PdfError {
+		let numCols = widths.Len()
+		// Validate all cells upfront for WinAnsi compliance before emitting operators.
+		if isStd {
+			var vi: I64 = 0
+			for vi < flatLines.Len() {
+				if !IsWinAnsiPrintable(flatLines[vi]) {
+					return .Err(PdfError.New(
+						.FontError,
+						"pdf-gen: non-ASCII or control text requires an embedded TrueType font (Type0/Identity-H)",
+					))
+				}
+				vi += 1
+			}
+		}
+
+		let pg = self.pages[page as I64]
+		if isStd {
+			EnsureStdFontRef(pg, fontName)
+		} else {
+			EnsureEmbedFontRef(pg, embedIdx)
+		}
+		let out = pg.content
+		let yBottom = yTop - rowH
+
+		// 1. Batched cell background fills and borders in a single graphics state.
+		out.AppendSlice(rectPrefix)
+		var x = xStart
+		var ci: I64 = 0
+		for ci < numCols {
+			let cw = widths[ci]
+			AppendPdfNum(out, x)
+			out.Push(b' ')
+			AppendPdfNum(out, yBottom)
+			out.Push(b' ')
+			AppendPdfNum(out, cw)
+			out.Push(b' ')
+			AppendPdfNum(out, rowH)
+			AppendStr(out, " re ")
+			x += cw
+			ci += 1
+		}
+		if fillBg {
+			AppendStr(out, "B Q\n")
+		} else {
+			AppendStr(out, "S Q\n")
+		}
+
+		// 2. Batched cell text in a single text object (`BT ... ET`).
+		out.AppendSlice(textPrefix)
+		x = xStart
+		ci = 0
+		for ci < numCols {
+			let cw = widths[ci]
+			let colAlign = aligns[ci]
+			let startIdx = colStarts[ci]
+			let count = colCounts[ci]
+			var li: I64 = 0
+			for li < count {
+				let lineText = flatLines[startIdx + li]
+				var textX = x + padPt
+				match colAlign {
+					.Left => {}
+					.Center => {
+						let lw = MeasureLineWidth(*self, isStd, fontName, embedIdx, lineText, fontSize)
+						let centered = x + (cw - lw) * 0.5
+						if centered > textX {
+							textX = centered
+						}
+					}
+					.Right => {
+						let lw = MeasureLineWidth(*self, isStd, fontName, embedIdx, lineText, fontSize)
+						let righted = x + cw - padPt - lw
+						if righted > textX {
+							textX = righted
+						}
+					}
+				}
+				let lineY = yTop - padPt - (li as F64 + 0.8) * lineH
+				AppendStr(out, "1 0 0 1 ")
+				AppendPdfNum(out, textX)
+				out.Push(b' ')
+				AppendPdfNum(out, lineY)
+				AppendStr(out, " Tm ")
+				if isStd {
+					AppendEscapedPdfString(out, lineText)
+				} else {
+					EncodeEmbedTextHexInto(self.embedFonts[embedIdx], lineText, out)
+				}
+				AppendStr(out, " Tj\n")
+				li += 1
+			}
+			x += cw
+			ci += 1
+		}
+		AppendStr(out, "ET\n")
+		.Ok(.())
+	}
+}

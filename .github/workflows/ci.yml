@@ -56,20 +56,32 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed .
 
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
-      - name: Pure Lin boundary scan
+      - name: Pure Lin boundary and <=600L scan
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bcurl\b|\bstty\b' src/ --exclude='*_test.lin'; then
+          set -euo pipefail
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|\bcurl\b|\bstty\b|\bunsafe\b' src/ --exclude='*_test.lin'; then
             echo "ERROR: non-pure construct found in library src/"
             exit 1
           fi
+          for f in src/*.lin; do
+            case "$f" in *_test.lin|*_bench_test.lin) continue ;; esac
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "ERROR: $f exceeds 600 lines ($lines)"
+              exit 1
+            fi
+          done
